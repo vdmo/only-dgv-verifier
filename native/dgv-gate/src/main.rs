@@ -1551,6 +1551,20 @@ async fn build_defer_response(
     )
 }
 
+/// Claim a deferred request before deciding it: one caller only, and only if the claim is recorded.
+async fn claim_pending(app: &AppState, pending_token: &str) -> Result<(), axum::response::Response> {
+    match app.storage.mark_pending_resolved(pending_token).await {
+        Ok(()) => Ok(()),
+        Err(StorageError::Conflict) => {
+            Err((StatusCode::CONFLICT, Json(json!({"error": "already_resolved"}))).into_response())
+        }
+        Err(e) => {
+            log_event("error", "resolve_not_recorded", json!({"error": e.to_string()}));
+            Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "resolve_not_recorded"}))).into_response())
+        }
+    }
+}
+
 /// POST /resolve/:pending_token — re-checks quorum for a DEFER'd proposal.
 /// Still pending → returns DEFER again. Quorum now clean/revoked → runs the
 /// exact same evaluate_and_finalize path a normal /govern call would have
@@ -1615,7 +1629,9 @@ async fn handle_resolve(
     };
 
     if now > pending.expires_unix_ms {
-        let _ = app.storage.mark_pending_resolved(&pending_token).await;
+        if let Err(refused) = claim_pending(&app, &pending_token).await {
+            return refused;
+        }
         let expired_reason = format!("defer_window_expired: {}", pending.reason);
         let revocation = Some(RevocationRecord {
             actor_id: pending.agent_id.clone(),
@@ -1673,7 +1689,9 @@ async fn handle_resolve(
         }
     };
 
-    let _ = app.storage.mark_pending_resolved(&pending_token).await;
+    if let Err(refused) = claim_pending(&app, &pending_token).await {
+        return refused;
+    }
     let (status, body) = evaluate_and_finalize(
         &app,
         &p,
@@ -1908,17 +1926,33 @@ async fn handle_execute(
 
     // 6a. Delegation chain revocation — a delegated token's authority flows
     // from its ancestors; if any ancestor's grantee (i.e. delegator) is
-    // revoked, delegated authority dies with it. Bounded by depth.
+    // revoked, delegated authority dies with it. Nothing runs unless every
+    // ancestor can be read and checked; the bound only stops a looping chain.
     {
         let mut ancestor = token.parent_token_id.clone();
-        for _ in 0..8 {
-            let pid = match ancestor {
-                Some(ref p) => p.clone(),
-                None => break,
+        let mut remaining = app.max_delegation_depth.max(8);
+        while let Some(pid) = ancestor {
+            let found = if remaining > 0 {
+                app.storage.get_token(&pid).await.map_err(|e| e.to_string())
+            } else {
+                Err("chain is longer than the delegation limit".to_string())
             };
-            let ptok = match app.storage.get_token(&pid).await {
+            remaining -= 1;
+            let ptok = match found {
                 Ok(Some(t)) => t,
-                _ => break,
+                unreadable => {
+                    let why = unreadable.err().unwrap_or_else(|| "parent record not found".to_string());
+                    log_event("error", "delegation_chain_unverifiable", json!({"run_id": run_id, "error": why}));
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(ExecuteResponse {
+                            allowed: false,
+                            deny_reason: Some("delegation_chain_unverifiable".to_string()),
+                            receipt: json!({"run_id": run_id, "verified": false}),
+                            run_id,
+                        }),
+                    );
+                }
             };
             if !ptok.granted_to.is_empty() {
                 match check_revocation_with_quorum(&app, &ptok.granted_to).await {
@@ -1980,13 +2014,20 @@ async fn handle_execute(
         }
     }
 
-    // 7. Mark token consumed (atomic)
-    if let Err(StorageError::Conflict) = app.storage.mark_token_consumed(&req.token_id, now).await {
+    // 7. Mark token consumed (atomic). Nothing runs unless this use is recorded.
+    if let Err(e) = app.storage.mark_token_consumed(&req.token_id, now).await {
+        let (status, reason) = match e {
+            StorageError::Conflict => (StatusCode::FORBIDDEN, "token_already_consumed"),
+            other => {
+                log_event("error", "token_use_not_recorded", json!({"run_id": run_id, "error": other.to_string()}));
+                (StatusCode::SERVICE_UNAVAILABLE, "token_use_not_recorded")
+            }
+        };
         return (
-            StatusCode::FORBIDDEN,
+            status,
             Json(ExecuteResponse {
                 allowed: false,
-                deny_reason: Some("token_already_consumed".to_string()),
+                deny_reason: Some(reason.to_string()),
                 receipt: json!({"run_id": run_id, "verified": false}),
                 run_id,
             }),

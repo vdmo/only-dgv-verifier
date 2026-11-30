@@ -9,6 +9,8 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
+> **Security fixes, 30 November 2026.** If you run a gate built from `cc2561a` or earlier, upgrade now. See [CHANGELOG.md](CHANGELOG.md).
+
 ## How it works
 
 ```text

@@ -920,10 +920,13 @@ impl Storage for PostgresStorage {
     }
 
     async fn mark_pending_resolved(&self, pending_token: &str) -> Result<(), StorageError> {
-        sqlx::query("UPDATE pending_decisions SET resolved = TRUE WHERE pending_token = $1")
+        let result = sqlx::query("UPDATE pending_decisions SET resolved = TRUE WHERE pending_token = $1 AND resolved = FALSE")
             .bind(pending_token)
             .execute(&self.pool)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Conflict); // already resolved
+        }
         Ok(())
     }
 
