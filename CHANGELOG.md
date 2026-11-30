@@ -1,9 +1,15 @@
 # Changes
 
+## Container health check
+
+The gate image did not include `curl`, so Docker's health check could not succeed, and it always asked on port 7878.
+The image now includes `curl` and asks on the port in `DGV_LISTEN_ADDR`.
+
 ## 30 November 2026: security fixes. Upgrade now
 
-**Affected:** gates built from commit `cc2561a` or earlier. Rebuild from the current `main` and restart. No database
-migration or policy change is needed.
+**Affected:** gates built from commit `cc2561a` or earlier. Rebuild from the current `main`, then replace the running
+container (`docker compose -f docker-compose.gate.yml up -d --build gate`), or restart the gate if you run it without
+Docker. Restarting an old container keeps the old code. No database migration or policy change is needed.
 
 | What could happen before | Now |
 |---|---|
