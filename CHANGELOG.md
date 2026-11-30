@@ -1,5 +1,50 @@
 # Changes
 
+## 30 November 2026, fourth round: tenants, stored policies, tool reports. Upgrade, then save your policies again
+
+> **After upgrading, the gate approves nothing until each policy has been saved again.** Policies saved by an older
+> gate are refused with `policy_signature_invalid`. Plan for this before you restart a gate that is in use.
+
+**Affected:** gates built from commit `c948d20` or earlier.
+
+### How to upgrade
+
+1. **Before upgrading, write down every policy you use**, including its script, `min_approvals` and
+   `min_justification_length`. `GET /policies/{tool}/{action}` returns a global policy. Take tenant policies from your
+   own source.
+2. Rebuild from the current `main`, then replace the running container
+   (`docker compose -f docker-compose.gate.yml up -d --build gate`), or restart the gate if you run it without Docker.
+3. Save each policy again with the new gate: `POST /policies`, or `POST /tenant/{tenant_id}/policies` for a tenant.
+   Include its approval and justification requirements.
+4. Check with a test request that approvals work again.
+
+`POST /policies/load-file` also signs correctly, but it saves every policy with **no approval or justification
+requirement**. Do not use it for policies that have one. Rolling back to a version saved before the upgrade gives a
+policy that is refused.
+
+### What changed
+
+| What could happen before | Now |
+|---|---|
+| A request chose its own tenant, or left it out, so an agent could be judged by more lenient rules than its own. | The tenant comes from the signed login's `tenant_id` claim. A request naming a different one is refused: `tenant_mismatch`. |
+| Someone able to write to the database could remove a policy's signature, lower its approval or justification requirement, or copy in rules signed for something else, and the gate still approved. | The signature covers the tenant, tool, action, rules and both requirements. Unsigned or altered policies are refused. |
+| Any signed-in agent could report failures for a tool and block it for everyone. | An agent can report only on a run it has just made: `403 no_run_to_report` otherwise. |
+
+### Changes your code and setup may need
+
+- If you use tenants with logins, your login provider must put `tenant_id` in the token. A login without it can no
+  longer name a tenant, and gets the global rules.
+- Report a tool's outcome as the agent that ran it, once per run, within 10 minutes. The gate keeps this in memory:
+  send the report to the same running instance. A restart forgets unreported runs.
+
+### Limits
+
+An agent that does use a tool can still block it with false failure reports about its own runs. The signature does not
+stop someone with database access from switching an older signed policy back on, or from removing a tenant policy so
+that the global one applies.
+
+The new test is `test_tenant_policy_health.py`.
+
 ## 30 November 2026, third round: evidence registration. Upgrade now
 
 **Affected:** gates built from commit `83eccce` or earlier. Rebuild from the current `main`, then replace the running

@@ -355,6 +355,8 @@ struct AppState {
     /// Circuit breaker state per tool — tracks failures and auto-disables tools
     /// that exceed the failure threshold.
     tool_health: Arc<std::sync::Mutex<std::collections::HashMap<String, ToolHealth>>>,
+    /// When each (agent, tool) ran an action it has not yet reported on.
+    tool_runs: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), Vec<i64>>>>,
     /// Optional external semantic verifier webhook — the gate POSTs the
     /// justification + action context and expects {allowed, reason, confidence}.
     /// The gate itself performs no LLM analysis; this is a pluggable hook.
@@ -471,6 +473,9 @@ struct JwksCacheEntry {
 #[derive(Debug, Deserialize)]
 struct JwtClaims {
     sub: String,
+    /// The tenant the agent belongs to, if any. Decides which tenant policies apply to it.
+    #[serde(default)]
+    tenant_id: Option<String>,
     #[serde(default)]
     iss: Option<String>,
     #[serde(default)]
@@ -981,14 +986,26 @@ async fn extract_agent_id(
 
 // ── Policy signing ────────────────────────────────────────────────────────────
 
-/// Sign a policy script with the gate's signing key.
-fn sign_policy(keys: &SigningKeys, script: &str) -> String {
-    keys.sign_decision(script)
-}
-
-/// Verify a policy's signature against the gate's verifying key.
-fn verify_policy_signature(keys: &SigningKeys, script: &str, signature: &str) -> bool {
-    keys.verify_signature(script, signature)
+/// What a policy signature covers: everything the policy decides by, and where
+/// it applies. The prefix keeps it from being read as any other signature.
+fn policy_message(
+    tenant: Option<&str>,
+    policy_tool: &str,
+    policy_action: &str,
+    script: &str,
+    approvals_needed: i64,
+    justification_needed: i64,
+) -> String {
+    let body = json!({
+        "tenant_id": tenant,
+        "tool": policy_tool,
+        "action": policy_action,
+        "script": script,
+        "min_approvals": approvals_needed,
+        "min_justification_length": justification_needed,
+    });
+    let canonical = serde_jcs::to_string(&body).unwrap_or_else(|_| body.to_string());
+    format!("dgv-policy-v2:{}", sha256_hex(&canonical))
 }
 
 // ── POST /govern ────────────────────────────────────────────────────────────
@@ -1020,11 +1037,27 @@ async fn handle_govern(
     let mut p = req.proposal;
 
     // 0. JWT verification — if configured, verify the JWT and use the verified agent_id
-    if app.jwt_config.is_some() {
-        match extract_agent_id(&headers, &app.jwt_config, &p.agent_id).await {
-            Ok(verified_id) => {
+    let mut tenant_id = req.tenant_id.clone();
+    if let Some(ref config) = app.jwt_config {
+        match verify_jwt(&headers, config).await {
+            Ok((verified_id, claims)) => {
                 // Override the claimed agent_id with the verified one from JWT
                 p.agent_id = verified_id;
+                // The tenant comes from the signed login. A request may repeat
+                // it, but cannot choose another one or add one.
+                if tenant_id.is_some() && tenant_id != claims.tenant_id {
+                    return early_deny(
+                        &app,
+                        &p,
+                        unique_run_id(),
+                        vec!["tenant_mismatch".to_string()],
+                        0,
+                        StatusCode::OK,
+                        true,
+                    )
+                    .await;
+                }
+                tenant_id = claims.tenant_id;
             }
             Err(e) => {
                 // The agent_id here is only the caller's unverified claim (the
@@ -1133,7 +1166,7 @@ async fn handle_govern(
             // case) and it's specifically an insufficient-votes failure,
             // not a local storage outage (which stays fail-closed DENY).
             if e.starts_with("insufficient quorum") && !app.quorum_peers.is_empty() && app.quorum_size > 1 {
-                return build_defer_response(&app, &p, req.tenant_id.as_deref(), req.context_hash.as_deref(), &request_id, &run_id, now, &e).await;
+                return build_defer_response(&app, &p, tenant_id.as_deref(), req.context_hash.as_deref(), &request_id, &run_id, now, &e).await;
             }
             if app.partition_fail_closed {
                 Some(RevocationRecord {
@@ -1155,7 +1188,7 @@ async fn handle_govern(
     return evaluate_and_finalize(
         &app,
         &p,
-        req.tenant_id.as_deref(),
+        tenant_id.as_deref(),
         req.context_hash.as_deref(),
         request_id,
         run_id,
@@ -1208,6 +1241,8 @@ async fn evaluate_and_finalize(
             Some(tenant) => app.storage.get_tenant_active_policy(tenant, &p.tool, &p.action).await,
             None => Ok(None),
         };
+        // a signature says whether a policy is global or a tenant's
+        let applies_to = if matches!(tenant_policy, Ok(Some(_))) { tenant_id } else { None };
         let found = match tenant_policy {
             Ok(None) => app.storage.get_active_policy(&p.tool, &p.action).await,
             other => other,
@@ -1240,18 +1275,22 @@ async fn evaluate_and_finalize(
             break 'decide deny("no_policy_for_tool_action".to_string(), 0);
         }
 
-        // Verify policy signature — reject tampered policies
+        // Verify the policy signature: an unsigned or altered policy approves
+        // nothing. Policies saved by an older gate must be saved again.
         if let Some(ref pol) = policy {
-            if let Some(ref sig) = pol.signature {
-                if !verify_policy_signature(&app.keys, &pol.script, sig) {
-                    basis["policy"]["signature_valid"] = json!(false);
-                    log_event("warn", "policy_signature_invalid", json!({"tool": pol.tool, "action": pol.action}));
-                    break 'decide deny("policy_signature_invalid".to_string(), 0);
-                }
-            }
-            // If signature is None, policy was stored before signing was implemented — allow but warn
-            else {
-                log_event("warn", "unsigned_policy", json!({"tool": pol.tool, "action": pol.action}));
+            let message = policy_message(
+                applies_to,
+                &p.tool,
+                &p.action,
+                &pol.script,
+                pol.min_approvals,
+                pol.min_justification_length,
+            );
+            let signed = pol.signature.as_deref().is_some_and(|sig| app.keys.verify_signature(&message, sig));
+            if !signed {
+                basis["policy"]["signature_valid"] = json!(false);
+                log_event("warn", "policy_signature_invalid", json!({"tool": pol.tool, "action": pol.action}));
+                break 'decide deny("policy_signature_invalid".to_string(), 0);
             }
         }
         let policy_min_approvals = policy.as_ref().map(|p| p.min_approvals).unwrap_or(0);
@@ -2134,6 +2173,16 @@ async fn handle_execute(
         let mut c = app.counters.lock().unwrap();
         c.tokens_consumed += 1;
     }
+    {
+        // this run may be reported on, once (see /tool-health/report)
+        let mut runs = app.tool_runs.lock().unwrap();
+        let times = runs.entry((req.executor_id.clone(), req.tool.clone())).or_default();
+        times.retain(|t| now - *t <= RUN_REPORT_WINDOW_MS);
+        if times.len() >= MAX_UNREPORTED_RUNS {
+            times.remove(0);
+        }
+        times.push(now);
+    }
 
     // 8. Build receipt
     let receipt = json!({
@@ -2413,7 +2462,7 @@ async fn handle_store_policy(
 ) -> impl IntoResponse {
     let policy_id = format!("pol_{}", &sha256_hex(&format!("{}{}{}", req.tool, req.action, now_unix_ms()))[..16]);
     // Sign the policy script — prevents tampering with stored policies
-    let sig = sign_policy(&app.keys, &req.script);
+    let sig = app.keys.sign_decision(&policy_message(None, &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0)));
     let rec = PolicyRecord {
         policy_id: policy_id.clone(),
         tool: req.tool,
@@ -3147,7 +3196,7 @@ async fn handle_store_tenant_policy(
     Json(req): Json<StoreTenantPolicyRequest>,
 ) -> impl IntoResponse {
     let policy_id = format!("tpol_{}", &sha256_hex(&format!("{}{}{}{}", tenant_id, req.tool, req.action, now_unix_ms()))[..16]);
-    let sig = sign_policy(&app.keys, &req.script);
+    let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0)));
     let rec = PolicyRecord {
         policy_id: policy_id.clone(),
         tool: req.tool,
@@ -3302,7 +3351,7 @@ async fn handle_load_policy_file(
     if let Some(policies) = parsed.policies {
         for entry in policies {
             let policy_id = format!("pol_{}", &sha256_hex(&format!("{}{}{}{}", entry.tool, entry.action, entry.script, now_unix_ms()))[..16]);
-            let sig = sign_policy(&app.keys, &entry.script);
+            let sig = app.keys.sign_decision(&policy_message(None, &entry.tool, &entry.action, &entry.script, 0, 0));
             let rec = PolicyRecord {
                 policy_id: policy_id.clone(),
                 tool: entry.tool.clone(),
@@ -3327,7 +3376,7 @@ async fn handle_load_policy_file(
         for (tenant_id, policies) in tenant_policies {
             for entry in policies {
                 let policy_id = format!("tpol_{}", &sha256_hex(&format!("{}{}{}{}{}", tenant_id, entry.tool, entry.action, entry.script, now_unix_ms()))[..16]);
-                let sig = sign_policy(&app.keys, &entry.script);
+                let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &entry.tool, &entry.action, &entry.script, 0, 0));
                 let rec = PolicyRecord {
                     policy_id: policy_id.clone(),
                     tool: entry.tool.clone(),
@@ -3485,6 +3534,11 @@ async fn handle_approve(
 //
 // The gate authorizes tool calls but does not execute them — it cannot observe
 // downstream failures itself. Callers report execution outcomes via
+/// How long after a run its outcome may be reported.
+const RUN_REPORT_WINDOW_MS: i64 = 600_000;
+/// Unreported runs remembered for one agent and tool.
+const MAX_UNREPORTED_RUNS: usize = 1000;
+
 // POST /tool-health/report. After DGV_CIRCUIT_BREAKER_THRESHOLD consecutive
 // failures (default 5), the circuit opens and /govern denies new proposals for
 // that tool until DGV_CIRCUIT_BREAKER_COOLDOWN_MS (default 30s) elapses.
@@ -3499,8 +3553,31 @@ struct ToolHealthReport {
 
 async fn handle_tool_health_report(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ToolHealthReport>,
 ) -> impl IntoResponse {
+    // With logins configured, an agent reports only on runs it has just made,
+    // one report for each: otherwise anyone could block a tool for everyone.
+    if let Some(ref config) = app.jwt_config {
+        let agent = match verify_jwt(&headers, config).await {
+            Ok((agent, _)) => agent,
+            Err(e) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": format!("identity_verification_failed: {}", e)})),
+                );
+            }
+        };
+        let now = now_unix_ms();
+        let run_used = app.tool_runs.lock().unwrap().get_mut(&(agent, req.tool.clone())).and_then(|times| {
+            times.retain(|t| now - *t <= RUN_REPORT_WINDOW_MS);
+            times.pop()
+        });
+        if run_used.is_none() {
+            return (StatusCode::FORBIDDEN, Json(json!({"error": "no_run_to_report", "tool": req.tool})));
+        }
+    }
+
     let cb_threshold: u32 = std::env::var("DGV_CIRCUIT_BREAKER_THRESHOLD")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(5);
 
@@ -5002,6 +5079,7 @@ async fn main() {
         admin_key: admin_key.clone(),
         jwt_config,
         tool_health: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        tool_runs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         semantic_verifier_url,
         semantic_fail_closed,
         partition_fail_closed,

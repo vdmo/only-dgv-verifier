@@ -9,7 +9,7 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
-> **Security fixes, 30 November 2026.** If you run a gate built from `83eccce` or earlier, upgrade now. Some client code needs to change. See [CHANGELOG.md](CHANGELOG.md).
+> **Security fixes, 30 November 2026.** If you run a gate built from `c948d20` or earlier, upgrade, then **save your policies again**. Some client code needs to change. See [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
@@ -24,7 +24,8 @@ every decision is signed ──▶ export ──▶ replay offline
 ## What it does
 
 - **Closed by default:** no policy means no approval; no admin key or login setup means those routes are refused.
-- **Policies** written in a small rule language, with versions, rollback and per-tenant overrides.
+- **Policies** written in a small rule language, with versions, rollback and per-tenant overrides. With logins, the tenant comes from the
+  login's `tenant_id` claim.
 - **Offline policy tests:** `dgv-gate check` tells you what a policy would allow before you deploy it.
 - **Signed decisions** that can be verified, exported and re-run with `dgv-gate replay`.
 - **Single-use tokens** bound to the tool, action and parameters.

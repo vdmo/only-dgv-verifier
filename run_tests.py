@@ -29,6 +29,7 @@ SQLITE_SET = {
     "test_resolve_once.py": [],
     "test_authority_checks.py": [],
     "test_evidence_registration.py": [],
+    "test_tenant_policy_health.py": [],
     "test_policy_check.py": [],
     "test_gate.py": [],
     "test_gate_v3.py": [],
