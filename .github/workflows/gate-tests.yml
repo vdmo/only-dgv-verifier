@@ -1,0 +1,89 @@
+name: gate-tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Tests only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # throwaway database that exists only for this job
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # the engine must never react to the name of a test
+      - name: No test names in engine code
+        run: |
+          if grep -rnE '_tc_[0-9]|TC-[A-Z0-9]' native --include=*.rs --exclude-dir=target; then
+            echo "test names found in engine code"; exit 1
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Python dependencies
+        run: pip install "cryptography>=50"
+
+      - name: Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('native/Cargo.lock') }}
+
+      - name: Build the gate
+        working-directory: native
+        run: cargo build --release --locked -p dgv-gate
+
+      - name: Rust tests
+        working-directory: native
+        run: cargo test --release --locked -p dgv-gate -p dgv-storage -p only-lang -p only-quorum-core -p only-delegation-core --lib --bins --tests
+
+      - name: Example policy cases
+        run: native/target/release/dgv-gate check examples/policy_cases.json
+
+      # the README quick start, against a development gate
+      - name: Quick start
+        run: |
+          cd "$(mktemp -d)"
+          DGV_ADMIN_KEY=dev-admin-key DGV_ALLOW_UNAUTHENTICATED=1 "$GITHUB_WORKSPACE/native/target/release/dgv-gate" > gate.log 2>&1 &
+          for i in $(seq 40); do curl -sf http://127.0.0.1:7878/health > /dev/null && break; sleep 0.5; done
+          python "$GITHUB_WORKSPACE/examples/quickstart.py" && python "$GITHUB_WORKSPACE/examples/quickstart.py"; status=$?
+          kill %1
+          exit $status
+
+      - name: Gate tests (SQLite)
+        run: python run_tests.py
+
+      - name: Gate tests (Postgres)
+        run: python run_tests.py --postgres postgres://postgres@127.0.0.1:5432/postgres
+
+      - name: Container build
+        run: docker build -f Dockerfile.gate -t dgv-gate .

@@ -1,0 +1,55 @@
+{
+  "policies": [
+    {
+      "tool": "payments",
+      "action": "pay",
+      "script": "harmony(1e-12)\nbudget_limit(100)\nresidual()",
+      "min_justification_length": 10
+    }
+  ],
+  "cases": [
+    {
+      "name": "a small payment is approved",
+      "tool": "payments",
+      "action": "pay",
+      "risk_level": "50",
+      "justification": "synthetic invoice 1",
+      "expect": "ALLOW"
+    },
+    {
+      "name": "a payment over the budget is refused",
+      "tool": "payments",
+      "action": "pay",
+      "risk_level": "500",
+      "justification": "synthetic invoice 2",
+      "expect": "DENY"
+    },
+    {
+      "name": "a payment without a reason is refused",
+      "tool": "payments",
+      "action": "pay",
+      "risk_level": "50",
+      "expect": "DENY",
+      "reason_contains": "justification_too_short"
+    },
+    {
+      "name": "a revoked agent is refused",
+      "tool": "payments",
+      "action": "pay",
+      "risk_level": "50",
+      "justification": "synthetic invoice 3",
+      "revoked": "synthetic revocation",
+      "expect": "DENY",
+      "reason_contains": "authority_revoked"
+    },
+    {
+      "name": "an action nobody wrote a policy for is refused",
+      "tool": "payments",
+      "action": "delete_ledger",
+      "risk_level": "1",
+      "justification": "synthetic cleanup",
+      "expect": "DENY",
+      "reason_contains": "no_policy_for_tool_action"
+    }
+  ]
+}

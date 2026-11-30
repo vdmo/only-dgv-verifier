@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "dgv-gate",
+    "dgv-storage",
+    "only-lang",
+    "only-core",
+    "only-evolution",
+    "only-memory",
+    "only-quorum-core",
+    "only-delegation-core",
+]
+resolver = "2"

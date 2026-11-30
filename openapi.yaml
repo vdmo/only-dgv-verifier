@@ -1,0 +1,1266 @@
+openapi: 3.0.3
+info:
+  title: DGV Enforcement Gate API
+  description: |
+    HTTP enforcement gate for autonomous agents. Intercepts tool calls and returns
+    computed decisions with signed receipts. Supports persistent storage (SQLite/Postgres),
+    multi-tenant policies, distributed revocation, and rate limiting.
+
+    **Authentication**: Admin endpoints require `X-Admin-Key` header when `DGV_ADMIN_KEY`
+    is set. When `DGV_JWT_SECRET`, `DGV_JWT_PUBLIC_KEY`, `DGV_JWT_JWKS_URL`, or
+    `DGV_OIDC_ISSUER` (OIDC discovery via `.well-known/openid-configuration`) is set,
+    `/govern`, `/execute` and `/approve` require a valid
+    `Authorization: Bearer` JWT — HS256, RS256 (static PEM), or RS256 via JWKS with
+    `kid`-based key rotation. The `sub` claim becomes the verified agent identity.
+
+    **Circuit breakers**: `/tool-health/*` endpoints track per-tool failure
+    cascades and auto-deny new proposals while a circuit is open.
+
+    **Operations**: `GET /metrics` (Prometheus), structured JSON logging via
+    `DGV_LOG_FORMAT=json`, policy version history + rollback, graceful shutdown
+    on SIGTERM/SIGINT (drains in-flight requests).
+  version: "0.4.0"
+  contact:
+    name: DGV Verifier
+    url: https://github.com/vdmo/only-dgv-verifier
+
+servers:
+  - url: http://localhost:7878
+    description: Local development
+  - url: https://gate.example.com
+    description: Production (TLS terminated by reverse proxy)
+
+tags:
+  - name: Core
+    description: Core governance and execution endpoints
+  - name: Policies
+    description: Policy management (admin)
+  - name: Revocations
+    description: Revocation management (admin)
+  - name: Tenants
+    description: Multi-tenant isolation (admin)
+  - name: Config
+    description: Runtime configuration (admin)
+  - name: CircuitBreaker
+    description: Per-tool circuit breakers — cascading-failure protection
+  - name: Agents
+    description: Agent key registry
+
+paths:
+  /govern:
+    post:
+      tags: [Core]
+      summary: Evaluate a proposal
+      description: |
+        Evaluates a tool call proposal against the active governance policy.
+        Returns a signed decision. If ALLOW, includes an auth token for execution.
+      operationId: govern
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Proposal'
+      responses:
+        '200':
+          description: Decision returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernResponse'
+
+  /execute:
+    post:
+      tags: [Core]
+      summary: Execute with a token
+      description: |
+        Verifies an auth token and marks it consumed. The token must match the
+        tool, action, and params hash. One-use only — replay is blocked.
+      operationId: execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecuteRequest'
+      responses:
+        '200':
+          description: Execution receipt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecuteResponse'
+        '403':
+          description: Token invalid, expired, consumed, or revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecuteResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecuteResponse'
+
+  /verify/{run_id}:
+    get:
+      tags: [Core]
+      summary: Verify a decision
+      description: |
+        Re-derives the decision hash from stored replay inputs and compares to
+        the stored hash. Detects tampering.
+      operationId: verify
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResponse'
+        '404':
+          description: Run ID not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerifyResponse'
+
+  /health:
+    get:
+      tags: [Core]
+      summary: Health check
+      operationId: health
+      responses:
+        '200':
+          description: Service health status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /stats:
+    get:
+      tags: [Core]
+      summary: Get statistics
+      operationId: stats
+      responses:
+        '200':
+          description: Decision and token counters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsResponse'
+
+  /policies:
+    post:
+      tags: [Policies]
+      summary: Store a policy
+      description: Store a governance policy for a tool+action pair. Requires admin key.
+      operationId: storePolicy
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StorePolicyRequest'
+      responses:
+        '200':
+          description: Policy stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorePolicyResponse'
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /policies/load-file:
+    post:
+      tags: [Policies]
+      summary: Load policies from a file
+      description: Bulk-load policies from a YAML or JSON file. Requires admin key.
+      operationId: loadPolicyFile
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoadPolicyFileRequest'
+      responses:
+        '200':
+          description: Policies loaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoadPolicyFileResponse'
+        '400':
+          description: File not found or parse error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /policies/{tool}/{action}:
+    get:
+      tags: [Policies]
+      summary: Get active policy
+      description: Get the active governance policy for a tool+action pair.
+      operationId: getPolicy
+      parameters:
+        - name: tool
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: action
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Active policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyRecord'
+        '404':
+          description: No active policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /revocations:
+    post:
+      tags: [Revocations]
+      summary: Revoke an actor
+      description: Revoke an agent's authority. Takes effect immediately. If DGV_PEERS is configured, a signed gossip broadcast is sent to each peer. Requires admin key.
+      operationId: revoke
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeRequest'
+      responses:
+        '200':
+          description: Actor revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revoked:
+                    type: boolean
+                  peers:
+                    type: integer
+                    description: Number of gossip peers the revocation was broadcast to
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+    get:
+      tags: [Revocations]
+      summary: List revocations
+      description: List all revoked actors. Public endpoint.
+      operationId: listRevocations
+      responses:
+        '200':
+          description: List of revocations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RevocationRecord'
+
+  /revocations/gossip:
+    post:
+      tags: [Revocations]
+      summary: Receive a signed revocation from a peer gate
+      description: >-
+        One-hop gossip ingress. The signature must verify against a key in
+        DGV_GOSSIP_KEYS; forged or unsigned messages are rejected. Records are
+        merged via idempotent upsert with a monotonicity guard — a record with
+        an older revoked_unix_ms than the stored one is ignored. Received
+        gossip is never re-broadcast. This is authenticated propagation, not
+        consensus.
+      operationId: gossipRevocation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GossipRevocation'
+      responses:
+        '200':
+          description: Gossip processed (stored or deduplicated)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  stored:
+                    type: boolean
+                  reason:
+                    type: string
+        '403':
+          description: Untrusted signer, malformed signature, or gossip not configured
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Storage unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /revocations/digest:
+    get:
+      tags: [Revocations]
+      summary: Divergence-detection digest
+      description: >-
+        Returns count, max revoked_unix_ms, and SHA-256 over canonically
+        sorted revocation entries. Two nodes holding identical revocation
+        state produce identical digests — a cheap check for divergence.
+      operationId: revocationsDigest
+      responses:
+        '200':
+          description: Revocation set digest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                  max_revoked_unix_ms:
+                    type: integer
+                  sha256:
+                    type: string
+        '503':
+          description: Storage unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /revocations/quorum-check:
+    post:
+      tags: [Revocations]
+      summary: Peer continuing-authority quorum check
+      description: >-
+        Signed peer query for continuing authority check. Nodes query a quorum
+        of cluster peers at execution time T₁ to verify continuing authority.
+        Returns "clean" or "revoked" signed with the responder's Ed25519 key.
+      operationId: revocationsQuorumCheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [actor_id, nonce, timestamp_ms]
+              properties:
+                actor_id:
+                  type: string
+                nonce:
+                  type: string
+                timestamp_ms:
+                  type: integer
+      responses:
+        '200':
+          description: Signed quorum check response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actor_id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [clean, revoked]
+                  record:
+                    $ref: '#/components/schemas/RevocationRecord'
+                  responder_vk:
+                    type: string
+                  nonce:
+                    type: string
+                  timestamp_ms:
+                    type: integer
+                  signature:
+                    type: string
+        '400':
+          description: Clock skew exceeded
+        '503':
+          description: Storage unavailable
+
+  /revocations/merkle:
+    get:
+      tags: [Revocations]
+      summary: 16-bucket Merkle prefix tree
+      description: >-
+        Returns a 16-bucket prefix Merkle tree over the entire revocation set.
+        Buckets partition keys by first hex char of SHA-256(actor_id). Nodes with
+        identical tree_root hold identical revocation state.
+      operationId: revocationsMerkle
+      responses:
+        '200':
+          description: Merkle prefix tree summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                  tree_root:
+                    type: string
+                  buckets:
+                    type: object
+        '503':
+          description: Storage unavailable
+
+  /revocations/bucket/{prefix}:
+    get:
+      tags: [Revocations]
+      summary: Get revocations in a specific bucket prefix
+      description: Returns all revocation records falling into the given 1-char hex bucket prefix (0-f).
+      operationId: revocationsBucket
+      parameters:
+        - name: prefix
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Bucket revocation records
+        '400':
+          description: Invalid prefix
+        '503':
+          description: Storage unavailable
+
+  /revocations/reconcile:
+    post:
+      tags: [Revocations]
+      summary: Active anti-entropy reconciliation
+      description: >-
+        Compares local Merkle prefix tree with peer's tree, identifies differing buckets,
+        pulls missing records and pushes local records. Eliminates partition divergence automatically.
+      operationId: revocationsReconcile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [peer]
+              properties:
+                peer:
+                  type: string
+                  description: Base URL of peer gate (e.g. http://127.0.0.1:7892)
+      responses:
+        '200':
+          description: Reconciliation outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reconciled:
+                    type: boolean
+                  divergent:
+                    type: boolean
+                  differing_buckets:
+                    type: array
+                    items:
+                      type: string
+                  pulled_count:
+                    type: integer
+                  pushed_count:
+                    type: integer
+                  tree_root:
+                    type: string
+        '502':
+          description: Peer unreachable or failed
+
+  /tenant/{tenant_id}/policies:
+    post:
+      tags: [Tenants]
+      summary: Store tenant-specific policy
+      description: Store a governance policy scoped to a specific tenant. Requires admin key.
+      operationId: storeTenantPolicy
+      security:
+        - adminKey: []
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StorePolicyRequest'
+      responses:
+        '200':
+          description: Tenant policy stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorePolicyResponse'
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /approve/{token_id}:
+    post:
+      tags: [Governance]
+      summary: Approve a token
+      description: Approve a token for multi-approval policies. Requires admin key.
+      operationId: approveToken
+      security:
+        - adminKey: []
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [approver_id]
+              properties:
+                approver_id:
+                  type: string
+                  description: ID of the approving entity
+      responses:
+        '200':
+          description: Token approved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                  token_id:
+                    type: string
+                  approval_count:
+                    type: integer
+                  min_approvals:
+                    type: integer
+        '404':
+          description: Token not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Token already consumed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /tool-health/report:
+    post:
+      tags: [CircuitBreaker]
+      summary: Report a tool execution outcome
+      description: |
+        Callers report downstream tool outcomes. Consecutive failures feed the
+        per-tool circuit breaker — after DGV_CIRCUIT_BREAKER_THRESHOLD failures
+        (default 5) the circuit opens and /govern denies new proposals for the
+        tool until DGV_CIRCUIT_BREAKER_COOLDOWN_MS (default 30s) elapses.
+      operationId: reportToolHealth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tool, success]
+              properties:
+                tool: {type: string}
+                success: {type: boolean}
+                detail: {type: string}
+      responses:
+        '200':
+          description: Updated circuit state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tool: {type: string}
+                  circuit_open: {type: boolean}
+                  consecutive_failures: {type: integer}
+
+  /tool-health:
+    get:
+      tags: [CircuitBreaker]
+      summary: Circuit breaker state for all tools
+      operationId: getToolHealth
+      responses:
+        '200':
+          description: Map of tool → breaker state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tools:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        circuit_open: {type: boolean}
+                        consecutive_failures: {type: integer}
+                        opened_at_ms: {type: integer, nullable: true}
+
+  /tool-health/reset/{tool}:
+    post:
+      tags: [CircuitBreaker]
+      summary: Manually reset a tool's circuit breaker
+      operationId: resetToolHealth
+      security:
+        - adminKey: []
+      parameters:
+        - name: tool
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Circuit reset
+        '401':
+          description: Admin auth required
+
+  /agents/keys:
+    post:
+      tags: [Agents]
+      summary: Register an agent's Ed25519 public key
+      description: |
+        Agents cannot self-register — keys are admin-provisioned. The key
+        verifies the agent's signatures on delegation requests. Requires admin key.
+      operationId: registerAgentKey
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_id, public_key_hex]
+              properties:
+                agent_id: {type: string}
+                public_key_hex:
+                  type: string
+                  description: hex-encoded Ed25519 public key (32 bytes)
+      responses:
+        '200': {description: Key registered}
+        '400': {description: Invalid public key}
+        '401': {description: Admin auth required}
+
+  /agents/keys/{agent_id}:
+    get:
+      tags: [Agents]
+      summary: Fetch an agent's registered public key
+      description: Public key lookup in the trusted registry.
+      operationId: getAgentKey
+      parameters:
+        - name: agent_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Registered key record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  agent_id: {type: string}
+                  public_key_hex: {type: string}
+                  registered_unix_ms: {type: integer}
+                  active: {type: boolean}
+        '404': {description: Agent key not found}
+    delete:
+      tags: [Agents]
+      summary: Deactivate an agent's key
+      description: The key can no longer be used. Admin.
+      operationId: deactivateAgentKey
+      security:
+        - adminKey: []
+      parameters:
+        - name: agent_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {description: Key deactivated}
+        '401': {description: Admin auth required}
+
+  /delegate:
+    post:
+      tags: [Delegation]
+      summary: Mint a strictly-narrower child token
+      description: |
+        The holder of a live parent token delegates authority to another agent.
+        Monotonic decay is enforced: the child authorizes the same tool+action,
+        params must be a JSON subset of the parent's (keys may be omitted, never
+        added or changed; array elements must come from the parent's array),
+        expiry must not exceed the parent's, and min_approvals is inherited.
+        Depth is bounded by DGV_MAX_DELEGATION_DEPTH (default 3). The delegator
+        signs `dgv-delegate-v1|parent|delegator|delegatee|params_hash|expiry`
+        with its registered Ed25519 key. A DelegationRecord is stored as
+        receipt-chain evidence. Revoking any ancestor in the chain kills all
+        delegated tokens at /execute time.
+      operationId: delegate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parent_token_id, delegator_id, delegatee_id, signature]
+              properties:
+                parent_token_id: {type: string}
+                delegator_id:
+                  type: string
+                  description: must equal the parent token's grantee
+                delegatee_id: {type: string}
+                params:
+                  type: object
+                  nullable: true
+                  description: narrowed params — JSON subset of the parent's; absent = inherit
+                expires_unix_ms:
+                  type: integer
+                  nullable: true
+                  description: child expiry — must not exceed the parent's
+                signature:
+                  type: string
+                  description: delegator's Ed25519 signature (hex) over the canonical delegation string
+      responses:
+        '200': {description: Child token minted}
+        '403': {description: 'Narrowing violation, bad signature, or revoked party'}
+        '404': {description: Parent token not found}
+        '410': {description: Parent expired or child expiry in the past}
+
+  /delegations/{token_id}:
+    get:
+      tags: [Delegation]
+      summary: Fetch a token's delegation lineage
+      description: Walks the chain upward — returns delegations ordered root→leaf.
+      operationId: delegationChain
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {description: Delegation chain (possibly empty)}
+
+  /policies/{tool}/{action}/versions:
+    get:
+      tags: [Policies]
+      summary: List all versions of a policy
+      description: Returns all stored versions (active and inactive), newest first.
+      operationId: policyVersions
+      parameters:
+        - name: tool
+          in: path
+          required: true
+          schema: {type: string}
+        - name: action
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Policy version history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tool: {type: string}
+                  action: {type: string}
+                  versions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PolicyRecord'
+
+  /policies/{policy_id}/rollback:
+    post:
+      tags: [Policies]
+      summary: Roll back to a previous policy version
+      description: |
+        Reactivates the specified policy version and deactivates all other
+        versions for the same tool+action. Requires admin key.
+      operationId: rollbackPolicy
+      security:
+        - adminKey: []
+      parameters:
+        - name: policy_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Rolled back
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rolled_back: {type: boolean}
+                  policy_id: {type: string}
+        '404': {description: Policy not found}
+        '401': {description: Admin auth required}
+
+  /metrics:
+    get:
+      tags: [Core]
+      summary: Prometheus metrics
+      description: |
+        Exposes gate counters and circuit-breaker state in Prometheus text
+        exposition format: dgv_decisions_total, dgv_denials_total,
+        dgv_tokens_issued_total, dgv_tokens_consumed_total, dgv_uptime_ms,
+        dgv_circuit_open{tool}, dgv_tool_consecutive_failures{tool}.
+      operationId: metrics
+      responses:
+        '200':
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: {type: string}
+
+  /config/rate-limit:
+    get:
+      tags: [Config]
+      summary: Get rate limit config
+      description: Get current rate limit configuration. Public endpoint.
+      operationId: getRateLimit
+      responses:
+        '200':
+          description: Current rate limit config
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateLimitConfig'
+
+    put:
+      tags: [Config]
+      summary: Update rate limit config
+      description: Update rate limit config at runtime. Requires admin key.
+      operationId: updateRateLimit
+      security:
+        - adminKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRateLimitRequest'
+      responses:
+        '200':
+          description: Updated config
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateLimitConfig'
+        '401':
+          description: Admin auth required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    adminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key
+      description: Admin API key (set via DGV_ADMIN_KEY env var)
+
+  schemas:
+    Proposal:
+      type: object
+      required: [request_id, agent_id, workflow, tool, action, params, justification, risk_level, identity]
+      properties:
+        request_id:
+          type: string
+        agent_id:
+          type: string
+        workflow:
+          type: string
+        tool:
+          type: string
+        action:
+          type: string
+        params:
+          type: object
+        justification:
+          type: string
+        risk_level:
+          type: string
+        identity:
+          type: object
+        tenant_id:
+          type: string
+          description: Optional tenant ID for multi-tenant isolation
+        context_hash:
+          type: string
+          description: Optional SHA-256 hash of the agent's full context (memory, session, etc.). Used in bind_context instead of tool+params hash.
+
+    GovernResponse:
+      type: object
+      properties:
+        decision:
+          $ref: '#/components/schemas/DecisionReturned'
+        evidence_pack_id:
+          type: string
+        signature:
+          type: string
+        verifying_key:
+          type: string
+
+    DecisionReturned:
+      type: object
+      properties:
+        request_id:
+          type: string
+        gate_state:
+          type: string
+          enum: [ALLOW, DENY, SILENCE, ESCALATE]
+        reason_codes:
+          type: array
+          items:
+            type: string
+        approvals_required:
+          type: integer
+        approvals_received:
+          type: integer
+        auth_token:
+          $ref: '#/components/schemas/AuthTokenIssued'
+          nullable: true
+        run_id:
+          type: string
+        decision_hash:
+          type: string
+        counterfactual:
+          type: object
+          nullable: true
+
+    AuthTokenIssued:
+      type: object
+      properties:
+        token_id:
+          type: string
+        request_id:
+          type: string
+        policy_version:
+          type: string
+        tool:
+          type: string
+        action:
+          type: string
+        vendor:
+          type: string
+        amount_cap:
+          type: integer
+        expires_unix_ms:
+          type: integer
+        approver_ids:
+          type: array
+          items:
+            type: string
+        signature:
+          type: string
+
+    ExecuteRequest:
+      type: object
+      required: [token_id, executor_id, tool, action, params]
+      properties:
+        token_id:
+          type: string
+        executor_id:
+          type: string
+        tool:
+          type: string
+        action:
+          type: string
+        params:
+          type: object
+
+    ExecuteResponse:
+      type: object
+      properties:
+        allowed:
+          type: boolean
+        deny_reason:
+          type: string
+          nullable: true
+        receipt:
+          type: object
+        run_id:
+          type: string
+
+    VerifyResponse:
+      type: object
+      properties:
+        run_id:
+          type: string
+        verified:
+          type: boolean
+        stored_decision_hash:
+          type: string
+          nullable: true
+        rederived_decision_hash:
+          type: string
+          nullable: true
+        gate_state:
+          type: string
+          nullable: true
+        reason_codes:
+          type: array
+          items:
+            type: string
+          nullable: true
+        created_unix_ms:
+          type: integer
+          nullable: true
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        storage:
+          type: string
+          enum: [connected, disconnected]
+        uptime_ms:
+          type: integer
+        signing_key_loaded:
+          type: boolean
+        jwt_mode:
+          type: string
+          enum: [disabled, hs256, rs256, jwks]
+        admin_auth:
+          type: boolean
+          description: Whether DGV_ADMIN_KEY is configured
+        verifying_key:
+          type: string
+
+    StatsResponse:
+      type: object
+      properties:
+        decisions_made:
+          type: integer
+        tokens_issued:
+          type: integer
+        tokens_consumed:
+          type: integer
+        denials:
+          type: integer
+
+    StorePolicyRequest:
+      type: object
+      required: [tool, action, script]
+      properties:
+        tool:
+          type: string
+        action:
+          type: string
+        script:
+          type: string
+          description: ONLY Lang governance script
+        policy_version:
+          type: string
+          default: v1
+        min_approvals:
+          type: integer
+          default: 0
+          description: Minimum approvals required before execution (0 = no approval needed)
+        min_justification_length:
+          type: integer
+          default: 0
+          description: Minimum justification length in characters (0 = no minimum)
+
+    StorePolicyResponse:
+      type: object
+      properties:
+        policy_id:
+          type: string
+        active:
+          type: boolean
+        signature:
+          type: string
+          description: Ed25519 signature of the policy script (hex)
+
+    LoadPolicyFileRequest:
+      type: object
+      required: [file_path]
+      properties:
+        file_path:
+          type: string
+          description: Path to YAML or JSON policy file
+
+    LoadPolicyFileResponse:
+      type: object
+      properties:
+        loaded:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+
+    PolicyRecord:
+      type: object
+      properties:
+        policy_id:
+          type: string
+        tool:
+          type: string
+        action:
+          type: string
+        script:
+          type: string
+        policy_version:
+          type: string
+        created_unix_ms:
+          type: integer
+        active:
+          type: boolean
+
+    RevokeRequest:
+      type: object
+      required: [actor_id, reason, revoked_by]
+      properties:
+        actor_id:
+          type: string
+        reason:
+          type: string
+        revoked_by:
+          type: string
+
+    RevocationRecord:
+      type: object
+      properties:
+        actor_id:
+          type: string
+        reason:
+          type: string
+        revoked_unix_ms:
+          type: integer
+        revoked_by:
+          type: string
+
+    GossipRevocation:
+      type: object
+      required: [actor_id, reason, revoked_unix_ms, revoked_by, origin, signature]
+      description: >-
+        Signed revocation record broadcast between peer gates. The signature
+        is Ed25519 over the canonical string
+        "dgv-revocation-v1|{actor_id}|{reason}|{revoked_unix_ms}|{revoked_by}|{origin}".
+      properties:
+        actor_id:
+          type: string
+        reason:
+          type: string
+        revoked_unix_ms:
+          type: integer
+        revoked_by:
+          type: string
+        origin:
+          type: string
+          description: Hex-encoded Ed25519 verifying key of the originating gate
+        signature:
+          type: string
+          description: Hex-encoded Ed25519 signature over the canonical string
+
+    RateLimitConfig:
+      type: object
+      properties:
+        max_requests:
+          type: integer
+        window_ms:
+          type: integer
+        enabled:
+          type: boolean
+
+    UpdateRateLimitRequest:
+      type: object
+      properties:
+        max_requests:
+          type: integer
+        window_ms:
+          type: integer
+        enabled:
+          type: boolean
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+        hint:
+          type: string
