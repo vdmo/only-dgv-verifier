@@ -4184,17 +4184,31 @@ async fn handle_register_evidence(
     use base64::Engine;
     let run_id = unique_run_id();
 
-    // Identity: when JWT is enabled, the registered_by must be the verified sub.
-    let registered_by = req.registered_by.clone().unwrap_or_else(|| "anonymous".to_string());
-    if app.jwt_config.is_some() {
-        if let Err(e) = extract_agent_id(&headers, &app.jwt_config, &registered_by).await {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error": format!("identity_verification_failed: {}", e), "run_id": run_id})),
-            )
-                .into_response();
+    // Identity: with logins configured, an artifact is registered under the
+    // signed-in agent and no other name.
+    let registered_by = if app.jwt_config.is_some() {
+        match extract_agent_id(&headers, &app.jwt_config, "").await {
+            Ok(verified) => {
+                if req.registered_by.as_deref().is_some_and(|claimed| claimed != verified) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error": "registered_by_mismatch", "run_id": run_id})),
+                    )
+                        .into_response();
+                }
+                verified
+            }
+            Err(e) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": format!("identity_verification_failed: {}", e), "run_id": run_id})),
+                )
+                    .into_response();
+            }
         }
-    }
+    } else {
+        req.registered_by.clone().unwrap_or_else(|| "anonymous".to_string())
+    };
 
     let mut verified = false;
     let mut size_bytes = req.size_bytes.unwrap_or(0);
@@ -4256,7 +4270,12 @@ async fn handle_register_evidence(
         registered_by,
         registered_unix_ms: now_unix_ms(),
     };
-    match app.storage.store_evidence_artifact(record).await {
+    match app.storage.insert_evidence_artifact(record).await {
+        Err(StorageError::Conflict) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "artifact_already_registered", "artifact_id": artifact_id})),
+        )
+            .into_response(),
         Ok(()) => (
             StatusCode::CREATED,
             Json(json!({

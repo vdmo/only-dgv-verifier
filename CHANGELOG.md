@@ -1,5 +1,28 @@
 # Changes
 
+## 30 November 2026, third round: evidence registration. Upgrade now
+
+**Affected:** gates built from commit `83eccce` or earlier. Rebuild from the current `main`, then replace the running
+container (`docker compose -f docker-compose.gate.yml up -d --build gate`), or restart the gate if you run it without
+Docker. No database migration or policy change is needed.
+
+| What could happen before | Now |
+|---|---|
+| A signed-in agent could register evidence under another agent's name. | Refused: `403 registered_by_mismatch`. |
+| A signed-in agent could register again under an existing artifact id and replace what was there, including another agent's evidence. | Refused: `409 artifact_already_registered`. |
+
+**Check evidence you already hold.** For artifacts registered before the upgrade, the recorded name and content may
+not be what the original registrant stored. Compare them with your own copies if you rely on them.
+
+**Changes your code may need**
+
+- With logins configured, leave `registered_by` out or set it to the signed-in agent. When it is left out, that agent
+  is now recorded (before, `anonymous`).
+- Register changed content under a new artifact id.
+- If you implement the `Storage` trait yourself, add `insert_evidence_artifact`.
+
+The new test is `test_evidence_registration.py`.
+
 ## 30 November 2026, second round: authority fixes. Upgrade now
 
 **Affected:** gates built from commit `aa24068` or earlier, including those that already took the first round of fixes

@@ -285,6 +285,8 @@ pub trait Storage: Send + Sync {
 
     // Evidence artifacts
     async fn store_evidence_artifact(&self, a: EvidenceArtifactRecord) -> Result<(), StorageError>;
+    /// Register a new artifact. An id that is already taken is a `Conflict`; nothing is overwritten.
+    async fn insert_evidence_artifact(&self, a: EvidenceArtifactRecord) -> Result<(), StorageError>;
     async fn get_evidence_artifact(&self, artifact_id: &str) -> Result<Option<EvidenceArtifactRecord>, StorageError>;
     async fn list_evidence_artifacts(&self, limit: i64) -> Result<Vec<EvidenceArtifactRecord>, StorageError>;
 

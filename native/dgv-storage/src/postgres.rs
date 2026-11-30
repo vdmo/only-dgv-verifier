@@ -807,6 +807,30 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn insert_evidence_artifact(&self, a: EvidenceArtifactRecord) -> Result<(), StorageError> {
+        let result = sqlx::query(
+            r#"INSERT INTO evidence_artifacts
+               (artifact_id, sha256, size_bytes, content_ref, content_b64, verified, metadata, registered_by, registered_unix_ms)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               ON CONFLICT (artifact_id) DO NOTHING"#,
+        )
+        .bind(&a.artifact_id)
+        .bind(&a.sha256)
+        .bind(a.size_bytes)
+        .bind(&a.content_ref)
+        .bind(&a.content_b64)
+        .bind(a.verified)
+        .bind(&a.metadata)
+        .bind(&a.registered_by)
+        .bind(a.registered_unix_ms)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::Conflict); // already registered
+        }
+        Ok(())
+    }
+
     async fn get_evidence_artifact(&self, artifact_id: &str) -> Result<Option<EvidenceArtifactRecord>, StorageError> {
         let row = sqlx::query("SELECT * FROM evidence_artifacts WHERE artifact_id = $1")
             .bind(artifact_id)
