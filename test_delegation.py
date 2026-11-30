@@ -200,14 +200,14 @@ def main():
         else:
             bad("child token executes narrowed action", f"{s} {ex}")
 
-        # ── Parent retains its own authority (attenuating copy) ─────────────
+        # ── Delegating hands the authority on ─────────────
         s, ex = execute(tok, "orch", parent_params)
-        if s == 200 and ex.get("allowed"):
-            ok("parent token still executes (delegation is a copy, not handoff)")
+        if s == 403 and ex.get("deny_reason") == "token_already_consumed":
+            ok("parent token is used up by delegating (handoff, not a copy)")
         else:
-            bad("parent token still executes", f"{s} {ex}")
+            bad("parent token is used up by delegating", f"{s} {ex}")
 
-        # ── Depth chain: orch → w1 → w2 → w3, depth 4 denied ────────────────
+                # ── Depth chain: orch → w1 → w2 → w3, depth 4 denied ────────────────
         s, gov = govern("orch", "req-p2", parent_params)
         tok2 = gov["decision"]["auth_token"]["token_id"]
         pexp2 = gov["decision"]["auth_token"]["expires_unix_ms"]

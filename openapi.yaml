@@ -761,7 +761,8 @@ paths:
         The holder of a live parent token delegates authority to another agent.
         Monotonic decay is enforced: the child authorizes the same tool+action,
         params must be a JSON subset of the parent's (keys may be omitted, never
-        added or changed; array elements must come from the parent's array),
+        added or changed; each array entry must match its own entry in the
+        parent's array). Delegating uses up the parent token,
         expiry must not exceed the parent's, and min_approvals is inherited.
         Depth is bounded by DGV_MAX_DELEGATION_DEPTH (default 3). The delegator
         signs `dgv-delegate-v1|parent|delegator|delegatee|params_hash|expiry`

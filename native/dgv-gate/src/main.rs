@@ -235,11 +235,51 @@ fn json_subset(child: &Value, parent: &Value) -> bool {
         (Value::Object(c), Value::Object(p)) => c
             .iter()
             .all(|(k, cv)| p.get(k).map_or(false, |pv| json_subset(cv, pv))),
-        (Value::Array(c), Value::Array(p)) => {
-            c.iter().all(|cv| p.iter().any(|pv| json_subset(cv, pv)))
-        }
+        (Value::Array(c), Value::Array(p)) => list_subset(c, p),
         _ => child == parent,
     }
+}
+
+/// A list may only shrink: each child entry needs a parent entry of its own, so
+/// that repeating an entry cannot widen the list.
+fn list_subset(child: &[Value], parent: &[Value]) -> bool {
+    if child.len() > parent.len() {
+        return false;
+    }
+    if parent.len() > 256 {
+        // too long to match entry by entry: only identical entries count
+        let mut left: std::collections::HashMap<String, usize> = Default::default();
+        for entry in parent {
+            *left.entry(entry.to_string()).or_insert(0) += 1;
+        }
+        return child.iter().all(|entry| match left.get_mut(&entry.to_string()) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        });
+    }
+    // which parent entries cover each child entry, then a one-to-one assignment
+    let fits: Vec<Vec<usize>> = child
+        .iter()
+        .map(|c| (0..parent.len()).filter(|&j| json_subset(c, &parent[j])).collect())
+        .collect();
+    fn place(c: usize, fits: &[Vec<usize>], owner: &mut [Option<usize>], seen: &mut [bool]) -> bool {
+        for &p in &fits[c] {
+            if seen[p] {
+                continue;
+            }
+            seen[p] = true;
+            if owner[p].map_or(true, |other| place(other, fits, owner, seen)) {
+                owner[p] = Some(c);
+                return true;
+            }
+        }
+        false
+    }
+    let mut owner = vec![None; parent.len()];
+    (0..child.len()).all(|c| place(c, &fits, &mut owner, &mut vec![false; parent.len()]))
 }
 
 // ── Signing keys ─────────────────────────────────────────────────────────────
@@ -1341,63 +1381,7 @@ async fn evaluate_and_finalize(
     let signature = app.keys.sign_decision(&decision_hash);
     let verifying_key = hex::encode(app.keys.vk.to_bytes());
 
-    // 5. Issue auth token if ALLOW
-    let auth_token = if pass {
-        let token_id = format!("tok_{}", &sha256_hex(&format!("{}{}", request_id, run_id))[..16]);
-        let token_rec = TokenRecord {
-            token_id: token_id.clone(),
-            request_id: request_id.clone(),
-            tool: p.tool.clone(),
-            action: p.action.clone(),
-            params_hash: compute_params_hash(&p.params),
-            expires_unix_ms: now + 300_000, // 5 minutes
-            consumed: false,
-            consumed_unix_ms: None,
-            decision_hash: decision_hash.clone(),
-            signature: signature.clone(),
-            created_unix_ms: now,
-            min_approvals: policy_min_approvals,
-            granted_to: p.agent_id.clone(),
-            parent_token_id: None,
-            delegation_depth: 0,
-        };
-        let _ = app.storage.store_token(token_rec).await;
-        {
-            let mut c = app.counters.lock().unwrap();
-            c.tokens_issued += 1;
-        }
-        Some(AuthTokenIssued {
-            token_id,
-            request_id: request_id.clone(),
-            policy_version: "v1".to_string(),
-            tool: p.tool.clone(),
-            action: p.action.clone(),
-            vendor: "dgv-gate".to_string(),
-            amount_cap: p.risk_level.parse::<f64>().unwrap_or(1000.0) as u64,
-            expires_unix_ms: (now + 300_000) as u64,
-            approver_ids: vec![p.agent_id.clone()],
-            signature: signature.clone(),
-        })
-    } else {
-        None
-    };
-
-    // 6. Build decision
-    let decision = DecisionReturned {
-        request_id: request_id.clone(),
-        gate_state: gate_state.clone(),
-        reason_codes: reason_codes.clone(),
-        approvals_required: policy_min_approvals as u32,
-        approvals_received: 0,
-        auth_token,
-        run_id: run_id.clone(),
-        decision_hash: decision_hash.clone(),
-        counterfactual: None,
-        pending_token: None,
-        retry_after_ms: None,
-    };
-
-    // 7. Persist decision
+    // 5. Persist the decision before anything is issued for it
     let replay_inputs = with_basis(&app.keys, &decision_hash, basis, json!({
         "tool": p.tool,
         "action": p.action,
@@ -1418,11 +1402,76 @@ async fn evaluate_and_finalize(
         parent_decision_hash: None, // set authoritatively by store_decision itself
     };
     if let Err(e) = app.storage.store_decision(dec_rec).await {
-        // The caller is about to receive a signed verdict for a decision that
-        // is not in the chain. Make that visible instead of dropping it.
+        // Make a verdict that is not in the chain visible, and approve nothing
+        // that cannot be recorded (DGV_PARTITION_POLICY=fail_open, for
+        // development only, still lets it through).
         DECISIONS_UNPERSISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log_event("error", "decision_persist_failed", json!({"error": e.to_string(), "run_id": run_id}));
+        if pass && app.partition_fail_closed {
+            return refuse_unsaved(app, p, &request_id, &run_id, "decision_not_recorded");
+        }
     }
+
+    // 6. Issue auth token if ALLOW
+    let auth_token = if pass {
+        let token_id = format!("tok_{}", &sha256_hex(&format!("{}{}", request_id, run_id))[..16]);
+        let token_rec = TokenRecord {
+            token_id: token_id.clone(),
+            request_id: request_id.clone(),
+            tool: p.tool.clone(),
+            action: p.action.clone(),
+            params_hash: compute_params_hash(&p.params),
+            expires_unix_ms: now + 300_000, // 5 minutes
+            consumed: false,
+            consumed_unix_ms: None,
+            decision_hash: decision_hash.clone(),
+            signature: signature.clone(),
+            created_unix_ms: now,
+            min_approvals: policy_min_approvals,
+            granted_to: p.agent_id.clone(),
+            parent_token_id: None,
+            delegation_depth: 0,
+        };
+        if let Err(e) = app.storage.store_token(token_rec).await {
+            log_event("error", "token_persist_failed", json!({"error": e.to_string(), "run_id": run_id}));
+            if app.partition_fail_closed {
+                return refuse_unsaved(app, p, &request_id, &run_id, "token_not_stored");
+            }
+        }
+        {
+            let mut c = app.counters.lock().unwrap();
+            c.tokens_issued += 1;
+        }
+        Some(AuthTokenIssued {
+            token_id,
+            request_id: request_id.clone(),
+            policy_version: "v1".to_string(),
+            tool: p.tool.clone(),
+            action: p.action.clone(),
+            vendor: "dgv-gate".to_string(),
+            amount_cap: p.risk_level.parse::<f64>().unwrap_or(1000.0) as u64,
+            expires_unix_ms: (now + 300_000) as u64,
+            approver_ids: vec![p.agent_id.clone()],
+            signature: signature.clone(),
+        })
+    } else {
+        None
+    };
+
+    // 7. Build decision
+    let decision = DecisionReturned {
+        request_id: request_id.clone(),
+        gate_state: gate_state.clone(),
+        reason_codes: reason_codes.clone(),
+        approvals_required: policy_min_approvals as u32,
+        approvals_received: 0,
+        auth_token,
+        run_id: run_id.clone(),
+        decision_hash: decision_hash.clone(),
+        counterfactual: None,
+        pending_token: None,
+        retry_after_ms: None,
+    };
 
     // R2: record this action so it's part of this agent's accumulated
     // session context for the next /govern call.
@@ -1452,6 +1501,46 @@ async fn evaluate_and_finalize(
     };
 
     (StatusCode::OK, Json(response))
+}
+
+/// An approval that cannot be saved is no approval: answer with a signed refusal.
+fn refuse_unsaved(
+    app: &AppState,
+    p: &ProposalSubmitted,
+    request_id: &str,
+    run_id: &str,
+    reason: &str,
+) -> (StatusCode, Json<GovernResponse>) {
+    let reason_codes = vec![reason.to_string()];
+    let decision_hash = compute_decision_hash(request_id, "DENY", &reason_codes, &p.tool, &p.action, &p.params);
+    let signature = app.keys.sign_decision(&decision_hash);
+    {
+        let mut c = app.counters.lock().unwrap();
+        c.decisions_made += 1;
+        c.denials += 1;
+    }
+    let decision = DecisionReturned {
+        request_id: request_id.to_string(),
+        gate_state: "DENY".to_string(),
+        reason_codes,
+        approvals_required: 0,
+        approvals_received: 0,
+        auth_token: None,
+        run_id: run_id.to_string(),
+        decision_hash,
+        counterfactual: None,
+        pending_token: None,
+        retry_after_ms: None,
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(GovernResponse {
+            decision,
+            evidence_pack_id: run_id.to_string(),
+            signature,
+            verifying_key: hex::encode(app.keys.vk.to_bytes()),
+        }),
+    )
 }
 
 /// AARM R4 DEFER: persists the proposal so it can be re-evaluated later
@@ -1735,12 +1824,19 @@ async fn handle_execute(
 
     // 0. JWT verification — if configured, verify the JWT
     if app.jwt_config.is_some() {
-        if let Err(e) = extract_agent_id(&headers, &app.jwt_config, &req.executor_id).await {
+        // The login must be the agent named as executor: naming another agent
+        // would otherwise let anyone with a login use that agent's token.
+        let refused = match extract_agent_id(&headers, &app.jwt_config, &req.executor_id).await {
+            Ok(verified) if verified == req.executor_id => None,
+            Ok(_) => Some((StatusCode::FORBIDDEN, "executor_identity_mismatch".to_string())),
+            Err(e) => Some((StatusCode::UNAUTHORIZED, format!("identity_verification_failed: {}", e))),
+        };
+        if let Some((status, reason)) = refused {
             return (
-                StatusCode::UNAUTHORIZED,
+                status,
                 Json(ExecuteResponse {
                     allowed: false,
-                    deny_reason: Some(format!("identity_verification_failed: {}", e)),
+                    deny_reason: Some(reason),
                     receipt: json!({"run_id": run_id, "verified": false}),
                     run_id,
                 }),
@@ -3322,6 +3418,39 @@ async fn handle_approve(
         );
     }
 
+    // Nobody approves their own request: not the holder of the token, nor any
+    // agent it was delegated from. A chain that cannot be read approves nothing.
+    let mut link = Some(token.clone());
+    let mut remaining = app.max_delegation_depth.max(8);
+    while let Some(current) = link {
+        if current.granted_to == approver_id {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "self_approval_not_allowed", "token_id": token_id})),
+            );
+        }
+        link = match current.parent_token_id {
+            None => None,
+            Some(parent_id) => {
+                let found = if remaining > 0 {
+                    app.storage.get_token(&parent_id).await.ok().flatten()
+                } else {
+                    None
+                };
+                remaining -= 1;
+                match found {
+                    Some(parent) => Some(parent),
+                    None => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error": "delegation_chain_unverifiable", "token_id": token_id})),
+                        );
+                    }
+                }
+            }
+        };
+    }
+
     // Sign the approval with the gate's key (approvals are gate-signed)
     let approval_sig = app.keys.sign_decision(&format!("approve:{}:{}", token_id, approver_id));
 
@@ -3624,7 +3753,7 @@ async fn handle_delegate(
     };
 
     // 4. Recover the parent's raw params for the subset check
-    let parent_decision = match app.storage.get_decision_by_request_id(&parent.request_id).await {
+    let parent_decision = match app.storage.get_decision_by_hash(&parent.decision_hash).await {
         Ok(Some(d)) => d,
         Ok(None) => {
             return (
@@ -3642,6 +3771,12 @@ async fn handle_delegate(
     let replay: Value = serde_json::from_str(&parent_decision.replay_inputs)
         .unwrap_or(json!({}));
     let parent_params = replay.get("params").cloned().unwrap_or(json!({}));
+    if compute_params_hash(&parent_params) != parent.params_hash {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "parent_params_unavailable"})),
+        );
+    }
 
     // 5. Child params must be a subset of the parent's — never wider
     let child_params = req.params.clone().unwrap_or_else(|| parent_params.clone());
@@ -3733,6 +3868,18 @@ async fn handle_delegate(
         }
     }
 
+    // Delegating hands the authority on: the parent token is used up here, so
+    // one approval never runs twice.
+    if let Err(e) = app.storage.mark_token_consumed(&req.parent_token_id, now).await {
+        return match e {
+            StorageError::Conflict => (StatusCode::FORBIDDEN, Json(json!({"error": "parent_token_consumed"}))),
+            other => {
+                log_event("error", "delegation_not_recorded", json!({"error": other.to_string()}));
+                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "delegation_not_recorded"})))
+            }
+        };
+    }
+
     // 9. Mint the child token — same tool+action, narrowed params/expiry,
     //    approvals inherited (never reduced)
     let delegation_id = format!("dlg_{}", &sha256_hex(&format!(
@@ -3772,17 +3919,11 @@ async fn handle_delegate(
         signature: req.signature.clone(),
         created_unix_ms: now,
     };
-    if let Err(e) = app.storage.store_token(child).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": format!("store_failed: {}", e)})),
-        );
-    }
     // Persist a decision record for the delegated grant — makes the child
     // token's params recoverable for further delegation and keeps the grant
     // auditable as a governance event.
     let child_run_id = unique_run_id();
-    let _ = app.storage.store_decision(DecisionRecord {
+    if let Err(e) = app.storage.store_decision(DecisionRecord {
         run_id: child_run_id,
         request_id: child_request_id.clone(),
         decision_hash: child_decision_hash.clone(),
@@ -3799,8 +3940,20 @@ async fn handle_delegate(
         signature: child_sig.clone(),
         created_unix_ms: now,
         parent_decision_hash: None, // set authoritatively by store_decision itself
-    }).await;
+    }).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": format!("store_failed: {}", e)})),
+        );
+    }
     if let Err(e) = app.storage.store_delegation(drec).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("store_failed: {}", e)})),
+        );
+    }
+    // last, so that no usable token exists without its records
+    if let Err(e) = app.storage.store_token(child).await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": format!("store_failed: {}", e)})),
@@ -5051,7 +5204,11 @@ mod adversarial_semantics {
         // narrowing is allowed
         assert!(json_subset(&json!({}), &json!({"a":1,"b":[1,2]})));
         assert!(json_subset(&json!({"b":[]}), &json!({"a":1,"b":[1,2]})));
-        assert!(json_subset(&json!({"b":[2,2,1]}), &json!({"b":[1,2]})));
+        assert!(json_subset(&json!({"b":[2,1]}), &json!({"b":[1,2]})));
+        // a list may not repeat an entry; each needs its own
+        assert!(!json_subset(&json!({"b":[2,2]}), &json!({"b":[1,2]})));
+        assert!(json_subset(&json!([{"a":1},{}]), &json!([{"a":1,"cap":5},{"a":1}])));
+        assert!(!json_subset(&json!([{"a":1},{"a":1}]), &json!([{"a":1},{"a":2}])));
     }
 
     #[test]
@@ -5215,7 +5372,21 @@ mod json_subset_model_diff {
             (Value::Number(a), Value::Number(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Array(c), Value::Array(p)) => {
-                c.iter().all(|x| p.iter().any(|y| sub_n(n - 1, x, y)))
+                // One to one. Stricter than JsonSubsetModel.lean, which still lets one parent
+                // entry cover several child entries and needs the same change.
+                fn assign(n: usize, c: &[Value], p: &[Value], used: &mut Vec<bool>) -> bool {
+                    let Some((first, rest)) = c.split_first() else { return true };
+                    (0..p.len()).any(|j| {
+                        if used[j] || !sub_n(n, first, &p[j]) {
+                            return false;
+                        }
+                        used[j] = true;
+                        let found = assign(n, rest, p, used);
+                        used[j] = false;
+                        found
+                    })
+                }
+                assign(n - 1, c, p, &mut vec![false; p.len()])
             }
             (Value::Object(c), Value::Object(p)) => c.iter().all(|(k, v)| {
                 p.iter().any(|(k2, w)| k2 == k && sub_n(n - 1, v, w))

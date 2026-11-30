@@ -235,6 +235,8 @@ pub trait Storage: Send + Sync {
     async fn store_decision(&self, d: DecisionRecord) -> Result<(), StorageError>;
     async fn get_decision(&self, run_id: &str) -> Result<Option<DecisionRecord>, StorageError>;
     async fn get_decision_by_request_id(&self, request_id: &str) -> Result<Option<DecisionRecord>, StorageError>;
+    /// The decision a token was issued for. Request ids are chosen by callers and may repeat; hashes identify content.
+    async fn get_decision_by_hash(&self, decision_hash: &str) -> Result<Option<DecisionRecord>, StorageError>;
     /// Decisions in chain order (oldest first), for offline export/verification.
     /// `after_unix_ms` paginates by `created_unix_ms` strictly greater-than.
     async fn list_decisions_chained(&self, after_unix_ms: i64, limit: i64) -> Result<Vec<DecisionRecord>, StorageError>;

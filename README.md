@@ -9,7 +9,7 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
-> **Security fixes, 30 November 2026.** If you run a gate built from `cc2561a` or earlier, upgrade now. See [CHANGELOG.md](CHANGELOG.md).
+> **Security fixes, 30 November 2026.** If you run a gate built from `aa24068` or earlier, upgrade now. Some client code needs to change. See [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
@@ -28,8 +28,9 @@ every decision is signed ──▶ export ──▶ replay offline
 - **Offline policy tests:** `dgv-gate check` tells you what a policy would allow before you deploy it.
 - **Signed decisions** that can be verified, exported and re-run with `dgv-gate replay`.
 - **Single-use tokens** bound to the tool, action and parameters.
-- **Delegation:** a token can be passed on with narrower authority, never wider.
-- **Approvals** by identified people before an action runs.
+- **Delegation:** a token can be handed on with equal or narrower authority. Handing it on uses it up.
+- **Approvals** by other signed-in identities before an action runs. The requester cannot approve its own request.
+  The gate has no list of approvers and cannot tell a person from an agent.
 - **Revocation** of an actor, including across several gates.
 - **Logins** with JWT (shared secret, RSA key, JWKS or OpenID Connect discovery).
 - **Rate limits and circuit breakers** to stop runaway agents.

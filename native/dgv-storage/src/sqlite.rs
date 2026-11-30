@@ -283,6 +283,27 @@ impl Storage for SqliteStorage {
         }
     }
 
+    async fn get_decision_by_hash(&self, decision_hash: &str) -> Result<Option<DecisionRecord>, StorageError> {
+        let row = sqlx::query("SELECT * FROM decisions WHERE decision_hash = ? ORDER BY created_unix_ms DESC LIMIT 1")
+            .bind(decision_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(DecisionRecord {
+                run_id: r.get("run_id"),
+                request_id: r.get("request_id"),
+                decision_hash: r.get("decision_hash"),
+                gate_state: r.get("gate_state"),
+                reason_codes: r.get("reason_codes"),
+                replay_inputs: r.get("replay_inputs"),
+                signature: r.get("signature"),
+                created_unix_ms: r.get("created_unix_ms"),
+                parent_decision_hash: r.get("parent_decision_hash"),
+            })),
+            None => Ok(None),
+        }
+    }
+
     async fn list_decisions_chained(&self, after_unix_ms: i64, limit: i64) -> Result<Vec<DecisionRecord>, StorageError> {
         let rows = sqlx::query(
             "SELECT * FROM decisions WHERE created_unix_ms > ? ORDER BY created_unix_ms ASC, rowid ASC LIMIT ?",
