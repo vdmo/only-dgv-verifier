@@ -277,6 +277,8 @@ pub trait Storage: Send + Sync {
     // Approvals
     async fn store_approval(&self, a: ApprovalRecord) -> Result<(), StorageError>;
     async fn count_approvals(&self, token_id: &str) -> Result<i64, StorageError>;
+    /// Who has approved a token.
+    async fn list_approvers(&self, token_id: &str) -> Result<Vec<String>, StorageError>;
 
     // Agent key registry
     async fn register_agent_key(&self, k: AgentKeyRecord) -> Result<(), StorageError>;

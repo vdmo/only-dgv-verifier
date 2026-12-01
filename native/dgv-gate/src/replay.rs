@@ -103,7 +103,7 @@ const LIMITS: &str = "What this cannot show:
 - that the recorded inputs were true. Revocation, an outside verifier's answer, a failed policy lookup and an invalid
   policy signature are taken as recorded;
 - that the export is complete: missing records are not detected;
-- anything about refusals before evaluation or deferrals beyond their signatures.";
+- anything about refusals before evaluation, deferrals or delegations beyond their signatures.";
 
 pub(crate) fn check_record(record: &Value, key: &VerifyingKey) -> Result<Outcome, String> {
     let text = |name: &str| record[name].as_str().ok_or(format!("missing '{}'", name));

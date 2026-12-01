@@ -9,7 +9,7 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
-> **Security fixes, 30 November 2026.** If you run a gate built from `c948d20` or earlier, upgrade, then **save your policies again**. Some client code needs to change. See [CHANGELOG.md](CHANGELOG.md).
+> **Security fixes, 1 December 2026.** If you run a gate built from `0ca1899` or earlier, upgrade now. Some settings and client code need to change, and from `c948d20` or earlier you must also **save your policies again**. See [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
 
@@ -119,7 +119,7 @@ See `.env.example` for the rest, `openapi.yaml` for the HTTP API and `DEPLOYMENT
 |---|---|---|
 | a policy for the tool and action (or the lookup fails) | denies it (`no_policy_for_tool_action`, `policy_lookup_failed`) | `DGV_ALLOW_UNPOLICIED=1` |
 | `DGV_ADMIN_KEY` | refuses every admin route: policies, keys, revocations, rate limit (403) | `DGV_ALLOW_OPEN_ADMIN=1` |
-| login setup (`DGV_JWT_*` or `DGV_OIDC_ISSUER`) | refuses `/govern`, `/execute`, `/approve`, `/delegate`, `/resolve`, `/tool-health/report` and evidence registration (401) | `DGV_ALLOW_UNAUTHENTICATED=1` |
+| login setup (`DGV_JWT_*` or `DGV_OIDC_ISSUER`) | refuses `/govern`, `/execute`, `/approve`, `/delegate`, `/resolve`, `/tool-health/report`, evidence registration and evidence checks (401) | `DGV_ALLOW_UNAUTHENTICATED=1` |
 
 A switch counts only when it is exactly `1`, and never overrides a configured admin key or login.
 
@@ -169,7 +169,7 @@ dgv-gate replay export.json --gate-key HEX [--strict]
 `export.json` is what `GET /decisions/export` returns, without `redact`. Offline, it checks every hash and signature and **runs each policy decision again** on the recorded inputs. Pin the gate key from a source you trust.
 
 - Replay shows the verdict follows from the recorded inputs, not that the inputs were true. Revocation, an outside verifier's answer, a failed policy lookup and an invalid policy signature are taken as recorded.
-- Refusals before evaluation (identity, rate limit, circuit breaker) and deferrals are signature-checked only. A repeated "still deferred" answer from `/resolve` is not recorded.
+- Refusals before evaluation (identity, rate limit, circuit breaker), deferrals and delegations are signature-checked only. A repeated "still deferred" answer from `/resolve` is not recorded.
 - Records made before inputs were recorded have none; they are counted, not failed. **So is a record whose inputs were
   deleted.** `--strict` fails the run for them.
 - A record missing from the export altogether is not detected.

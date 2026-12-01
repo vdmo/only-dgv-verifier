@@ -138,6 +138,17 @@ fn exact_big_ints(v: &Value) -> Value {
     }
 }
 
+/// Whether a value holds a number too large to be kept exactly. An integer beyond 64 bits, or a decimal this large,
+/// is held as a float, where neighbouring values look the same: an approval for one would cover the other.
+fn has_inexact_number(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.is_f64() && n.as_f64().is_some_and(|f| f.abs() > JCS_MAX_SAFE_INT as f64),
+        Value::Array(a) => a.iter().any(has_inexact_number),
+        Value::Object(o) => o.values().any(has_inexact_number),
+        _ => false,
+    }
+}
+
 fn compute_decision_hash(
     request_id: &str,
     gate_state: &str,
@@ -812,6 +823,29 @@ fn check_export_access(app: &AppState, headers: &HeaderMap) -> Result<(), axum::
     }
 }
 
+/// The agent whose login a request carries, if logins are configured and it carries a valid one.
+async fn signed_in_agent(app: &AppState, headers: &HeaderMap) -> Option<String> {
+    let config = app.jwt_config.as_ref()?;
+    verify_jwt(headers, config).await.ok().map(|(agent, _)| agent)
+}
+
+/// Who may read what an agent asked for, did or filed: the holder of the export or admin key, or one of the agents
+/// the record belongs to. A development gate without logins stays open.
+#[allow(clippy::result_large_err)]
+async fn check_read_access(app: &AppState, headers: &HeaderMap, owners: &[&str]) -> Result<(), axum::response::Response> {
+    if app.jwt_config.is_none() && app.allow_unauthenticated {
+        return Ok(());
+    }
+    let Err(refused) = check_export_access(app, headers) else {
+        return Ok(());
+    };
+    match signed_in_agent(app, headers).await {
+        Some(agent) if owners.contains(&agent.as_str()) => Ok(()),
+        Some(_) => Err((StatusCode::FORBIDDEN, Json(json!({"error": "not_yours_to_read"}))).into_response()),
+        None => Err(refused),
+    }
+}
+
 // ── JWT verification ─────────────────────────────────────────────────────────
 
 /// JWKS response format (RFC 7517)
@@ -946,6 +980,15 @@ async fn verify_jwt(
         validation.validate_aud = false;
     }
     validation.validate_exp = true;
+    // A claim that is only compared when present can be left out: require whatever is configured.
+    let mut required = vec!["exp"];
+    if config.issuer.is_some() {
+        required.push("iss");
+    }
+    if config.audience.is_some() {
+        required.push("aud");
+    }
+    validation.set_required_spec_claims(&required);
 
     let key = if let Some(ref jwks_url) = config.jwks_url {
         // JWKS mode — fetch the key by kid (TTL-cached)
@@ -1074,6 +1117,21 @@ async fn handle_govern(
                 .await;
             }
         }
+    }
+
+    if has_inexact_number(&p.params) {
+        // recorded without the values: they are not what was sent
+        p.params = json!({});
+        return early_deny(
+            &app,
+            &p,
+            unique_run_id(),
+            vec!["number_not_exact: send very large numbers as text".to_string()],
+            0,
+            StatusCode::OK,
+            app.jwt_config.is_some(),
+        )
+        .await;
     }
 
     let request_id = p.request_id.clone();
@@ -1701,6 +1759,7 @@ async fn claim_pending(app: &AppState, pending_token: &str) -> Result<(), axum::
 async fn handle_resolve(
     State(app): State<AppState>,
     Path(pending_token): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let pending = match app.storage.get_pending_decision(&pending_token).await {
         Ok(Some(p)) => p,
@@ -1719,6 +1778,23 @@ async fn handle_resolve(
                 .into_response();
         }
     };
+
+    // Deciding a request is for the agent that made it: anyone else would take the decision, and its token.
+    if let Some(ref config) = app.jwt_config {
+        match verify_jwt(&headers, config).await {
+            Ok((agent, _)) if agent == pending.agent_id => {}
+            Ok(_) => {
+                return (StatusCode::FORBIDDEN, Json(json!({"error": "requester_mismatch"}))).into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error": format!("identity_verification_failed: {}", e)})),
+                )
+                    .into_response();
+            }
+        }
+    }
 
     if pending.resolved {
         return (
@@ -2127,7 +2203,52 @@ async fn handle_execute(
 
     // 6b. Check approvals — if the policy required min_approvals, verify count
     if token.min_approvals > 0 {
-        let approval_count = app.storage.count_approvals(&req.token_id).await.unwrap_or(0);
+        // Approvals are counted now, at the time of use: one from an identity since revoked no longer counts.
+        let approvers = match app.storage.list_approvers(&req.token_id).await {
+            Ok(list) => list,
+            Err(e) => {
+                log_event("error", "approvals_unreadable", json!({"run_id": run_id, "error": e.to_string()}));
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(ExecuteResponse {
+                        allowed: false,
+                        deny_reason: Some("approvals_unreadable".to_string()),
+                        receipt: json!({"run_id": run_id, "verified": false}),
+                        run_id,
+                    }),
+                );
+            }
+        };
+        let mut approval_count: i64 = 0;
+        let mut unverifiable = false;
+        for approver in &approvers {
+            if approval_count >= token.min_approvals {
+                break;
+            }
+            match check_revocation_with_quorum(&app, approver).await {
+                QuorumOutcome::Revoked(_) => {}
+                QuorumOutcome::ConfirmedClean => approval_count += 1,
+                QuorumOutcome::PartitionFailure(e) => {
+                    if app.partition_fail_closed {
+                        unverifiable = true;
+                    } else {
+                        log_event("warn", "approver_revocation_check_fail_open_t1", json!({"error": e}));
+                        approval_count += 1;
+                    }
+                }
+            }
+        }
+        if approval_count < token.min_approvals && unverifiable {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ExecuteResponse {
+                    allowed: false,
+                    deny_reason: Some("approver_revocation_check_unavailable".to_string()),
+                    receipt: json!({"run_id": run_id, "verified": false, "partition": true}),
+                    run_id,
+                }),
+            );
+        }
         if approval_count < token.min_approvals {
             return (
                 StatusCode::FORBIDDEN,
@@ -2720,14 +2841,19 @@ async fn handle_usage_verifications(
 
 async fn handle_get_session_context(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(agent_id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(refused) = check_read_access(&app, &headers, &[agent_id.as_str()]).await {
+        return refused;
+    }
     match app.storage.get_session_context(&agent_id, 10).await {
         Ok(list) => (
             StatusCode::OK,
             Json(json!({ "agent_id": agent_id, "action_count": list.len(), "actions": list })),
-        ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
     }
 }
 
@@ -2885,14 +3011,15 @@ async fn check_revocation_with_quorum(
                                                 qc.timestamp_ms,
                                                 &qc.responder_vk,
                                             );
-                                            let is_trusted = app.gossip_keys.is_empty()
-                                                || app.gossip_keys.iter().any(|k| k == &vk);
+                                            // No listed key, no vote: a peer that cannot be told from a stranger confirms nothing.
+                                            let is_trusted = app.gossip_keys.iter().any(|k| k == &vk);
                                             if is_trusted && vk.verify(canonical.as_bytes(), &sig).is_ok() {
                                                 if qc.status == "revoked" {
                                                     // A valid signed "revoked" always denies, with or
                                                     // without a record (fail closed).
                                                     votes.push(qcore::Vote::Revoked);
-                                                    if let Some(rec) = qc.record {
+                                                    // the signature does not cover the record: keep it only if it is about this agent
+                                                    if let Some(rec) = qc.record.filter(|r| r.actor_id == actor_id) {
                                                         let _ = app.storage.store_revocation(rec.clone()).await;
                                                         revoked_rec = Some(rec);
                                                         break;
@@ -3500,6 +3627,26 @@ async fn handle_approve(
         };
     }
 
+    // A revoked identity approves nothing.
+    match check_revocation_with_quorum(&app, &approver_id).await {
+        QuorumOutcome::Revoked(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "approver_revoked", "token_id": token_id})),
+            );
+        }
+        QuorumOutcome::ConfirmedClean => {}
+        QuorumOutcome::PartitionFailure(e) => {
+            if app.partition_fail_closed {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": "approver_revocation_check_unavailable", "detail": e})),
+                );
+            }
+            log_event("warn", "approver_revocation_check_fail_open", json!({"error": e}));
+        }
+    }
+
     // Sign the approval with the gate's key (approvals are gate-signed)
     let approval_sig = app.keys.sign_decision(&format!("approve:{}:{}", token_id, approver_id));
 
@@ -3963,11 +4110,13 @@ async fn handle_delegate(
         "{}{}{}", req.parent_token_id, req.delegatee_id, now))[..16]);
     let child_token_id = format!("tok_{}", &sha256_hex(&format!(
         "{}{}", delegation_id, child_params_hash))[..16]);
-    let child_request_id = format!("deleg:{}", parent.request_id);
-    let child_decision_hash = sha256_hex(&format!(
-        "dgv-delegation-v1|{}|{}|{}|{}|{}",
-        req.parent_token_id, child_token_id, parent.tool, parent.action, child_params_hash
-    ));
+    // the token's own id keeps two delegations from ever sharing a decision hash
+    let child_request_id = format!("deleg:{}:{}", child_token_id, parent.request_id);
+    let child_reasons = vec!["delegated".to_string()];
+    // hashed like every other decision, so that the exported log verifies and replays
+    let child_decision_hash = compute_decision_hash(
+        &child_request_id, "ALLOW", &child_reasons, &parent.tool, &parent.action, &child_params,
+    );
     let child_sig = app.keys.sign_decision(&child_decision_hash);
 
     let child = TokenRecord {
@@ -4000,20 +4149,29 @@ async fn handle_delegate(
     // token's params recoverable for further delegation and keeps the grant
     // auditable as a governance event.
     let child_run_id = unique_run_id();
+    let basis = json!({
+        "stage": "delegation",
+        "agent_id": req.delegatee_id,
+        "delegator_id": req.delegator_id,
+        "parent_token_id": req.parent_token_id,
+        "child_token_id": child_token_id,
+        "expires_unix_ms": child_expiry,
+    });
+    let child_inputs = with_basis(&app.keys, &child_decision_hash, basis, json!({
+        "tool": parent.tool,
+        "action": parent.action,
+        "params": child_params,
+        "agent_id": req.delegatee_id,
+        "workflow": "delegation",
+        "delegated_from": req.parent_token_id,
+    }));
     if let Err(e) = app.storage.store_decision(DecisionRecord {
         run_id: child_run_id,
         request_id: child_request_id.clone(),
         decision_hash: child_decision_hash.clone(),
         gate_state: "ALLOW".to_string(),
-        reason_codes: "[\"delegated\"]".to_string(),
-        replay_inputs: json!({
-            "tool": parent.tool,
-            "action": parent.action,
-            "params": child_params,
-            "agent_id": req.delegatee_id,
-            "workflow": "delegation",
-            "delegated_from": req.parent_token_id,
-        }).to_string(),
+        reason_codes: serde_json::to_string(&child_reasons).unwrap_or_default(),
+        replay_inputs: child_inputs.to_string(),
         signature: child_sig.clone(),
         created_unix_ms: now,
         parent_decision_hash: None, // set authoritatively by store_decision itself
@@ -4063,6 +4221,7 @@ async fn handle_delegate(
 /// the lineage root→...→this token. Audit endpoint.
 async fn handle_delegation_chain(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> impl IntoResponse {
     let mut chain = Vec::new();
@@ -4078,15 +4237,23 @@ async fn handle_delegation_chain(
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"error": format!("storage_error: {}", e)})),
-                );
+                )
+                    .into_response();
             }
         }
     }
     chain.reverse();
+    // those who handed this authority on, or were handed it
+    let parties: Vec<&str> =
+        chain.iter().flat_map(|d| [d.delegator_id.as_str(), d.delegatee_id.as_str()]).collect();
+    if let Err(refused) = check_read_access(&app, &headers, &parties).await {
+        return refused;
+    }
     (
         StatusCode::OK,
         Json(json!({"token_id": token_id, "chain": chain, "depth": chain.len()})),
     )
+        .into_response()
 }
 
 // ── GET /policies/:tool/:action/versions — policy version history ────────────
@@ -4380,6 +4547,59 @@ async fn handle_register_evidence(
 /// doesn't turn the gate into an artifact store.
 const MAX_VERIFY_FETCH_BYTES: usize = 50 * 1024 * 1024;
 
+/// Whether an address is on the public internet. Whoever files a reference chooses where the gate connects, so the
+/// gate's own machine, its networks and other special ranges are all refused.
+fn is_public_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xfe) == 18))
+        }
+        // global unicast only, without the blocks that are reserved or that carry an IPv4 address inside
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+                && s[0] != 0x2002
+                && s[0] != 0x3fff
+        }
+    }
+}
+
+/// A client that can reach only the addresses the reference's host was checked to have: no redirects, no proxy, and
+/// no second name lookup that could answer differently.
+async fn evidence_fetch_client(content_ref: &str) -> Result<(reqwest::Client, reqwest::Url), (StatusCode, String)> {
+    let refused = |why: &str| (StatusCode::BAD_REQUEST, why.to_string());
+    let url = reqwest::Url::parse(content_ref).map_err(|_| refused("content_ref_not_a_url"))?;
+    let host = url.host_str().ok_or_else(|| refused("content_ref_not_a_url"))?.to_string();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare, port))
+        .await
+        .map_err(|_| (StatusCode::BAD_GATEWAY, "fetch_failed: the host name was not found".to_string()))?
+        .collect();
+    if addresses.is_empty() || addresses.iter().any(|a| !is_public_address(a.ip())) {
+        return Err(refused("content_ref_address_not_allowed"));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(&host, &addresses)
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("fetch_unavailable: {}", e)))?;
+    Ok((client, url))
+}
+
 #[derive(Serialize)]
 struct EvidenceVerifyResult {
     artifact_id: String,
@@ -4405,7 +4625,11 @@ async fn handle_verify_evidence(
         }
     }
 
-    let mut record = match app.storage.get_evidence_artifact(&artifact_id).await {
+    let found = match readable_evidence(&app, &headers, &artifact_id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    let mut record = match found {
         Ok(Some(r)) => r,
         Ok(None) => {
             return (
@@ -4455,12 +4679,12 @@ async fn handle_verify_evidence(
     let declared_sha256 = record.sha256.to_lowercase();
     let declared_size_bytes = record.size_bytes;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_default();
+    let (client, url) = match evidence_fetch_client(&content_ref).await {
+        Ok(ready) => ready,
+        Err((status, error)) => return (status, Json(json!({"error": error}))).into_response(),
+    };
 
-    let resp = match client.get(&content_ref).send().await {
+    let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -4552,11 +4776,29 @@ async fn handle_verify_evidence(
         .into_response()
 }
 
+/// An artifact for a caller who may read it. A caller who may not is told the same whether or not it exists.
+#[allow(clippy::result_large_err)]
+async fn readable_evidence(
+    app: &AppState,
+    headers: &HeaderMap,
+    artifact_id: &str,
+) -> Result<Result<Option<EvidenceArtifactRecord>, StorageError>, axum::response::Response> {
+    let found = app.storage.get_evidence_artifact(artifact_id).await;
+    let owner = found.as_ref().ok().and_then(|a| a.as_ref()).map(|a| a.registered_by.as_str());
+    check_read_access(app, headers, owner.as_slice()).await?;
+    Ok(found)
+}
+
 async fn handle_get_evidence(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(artifact_id): Path<String>,
 ) -> impl IntoResponse {
-    match app.storage.get_evidence_artifact(&artifact_id).await {
+    let found = match readable_evidence(&app, &headers, &artifact_id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match found {
         Ok(Some(a)) => (
             StatusCode::OK,
             Json(serde_json::to_value(&a).unwrap_or(json!({}))),
@@ -4583,9 +4825,14 @@ async fn handle_get_evidence(
 /// recorded, not a certification that it's trustworthy.
 async fn handle_evidence_slsa_provenance(
     State(app): State<AppState>,
+    headers: HeaderMap,
     Path(artifact_id): Path<String>,
 ) -> impl IntoResponse {
-    match app.storage.get_evidence_artifact(&artifact_id).await {
+    let found = match readable_evidence(&app, &headers, &artifact_id).await {
+        Ok(found) => found,
+        Err(refused) => return refused,
+    };
+    match found {
         Ok(Some(a)) => {
             let started_on = chrono::DateTime::from_timestamp_millis(a.registered_unix_ms)
                 .map(|dt| dt.to_rfc3339())
@@ -4629,11 +4876,20 @@ async fn handle_evidence_slsa_provenance(
     }
 }
 
-async fn handle_list_evidence(State(app): State<AppState>) -> impl IntoResponse {
+async fn handle_list_evidence(State(app): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    // everything for a key holder, otherwise only what the signed-in agent filed itself
+    let mut only: Option<String> = None;
+    if let Err(refused) = check_read_access(&app, &headers, &[]).await {
+        match signed_in_agent(&app, &headers).await {
+            Some(agent) => only = Some(agent),
+            None => return refused,
+        }
+    }
     match app.storage.list_evidence_artifacts(200).await {
         Ok(items) => {
             let stripped: Vec<Value> = items
                 .iter()
+                .filter(|a| only.as_ref().is_none_or(|agent| &a.registered_by == agent))
                 .map(|a| {
                     let mut v = serde_json::to_value(a).unwrap_or(json!({}));
                     // listings never carry inline payloads
@@ -5034,6 +5290,10 @@ async fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(1500);
 
+    if !quorum_peers.is_empty() && gossip_keys.is_empty() {
+        eprintln!("WARNING: DGV_QUORUM_PEERS is set without DGV_GOSSIP_KEYS: no peer answer will count.");
+    }
+
     if !quorum_peers.is_empty() {
         log_event("info", "quorum_config", json!({
             "quorum_peers": quorum_peers.len(),
@@ -5129,7 +5389,6 @@ async fn main() {
         .route("/revocations/quorum-check", post(handle_quorum_check))
         .route("/revocations/merkle", get(handle_revocations_merkle))
         .route("/revocations/bucket/:prefix", get(handle_revocations_bucket))
-        .route("/revocations/reconcile", post(handle_reconcile))
         .route("/tool-health", get(handle_tool_health))
         .route("/session/:agent_id", get(handle_get_session_context))
         .route("/agents/keys/:agent_id", get(handle_get_agent_key))
@@ -5140,7 +5399,6 @@ async fn main() {
         .route("/governance/revision", get(handle_governance_revision))
         .route("/evidence/artifacts", get(handle_list_evidence))
         .route("/evidence/artifacts/:artifact_id", get(handle_get_evidence))
-        .route("/evidence/artifacts/:artifact_id/verify", post(handle_verify_evidence))
         .route("/evidence/artifacts/:artifact_id/slsa", get(handle_evidence_slsa_provenance));
 
     // Routes on which an agent acts (need a configured login)
@@ -5152,6 +5410,7 @@ async fn main() {
         .route("/resolve/:pending_token", post(handle_resolve))
         .route("/tool-health/report", post(handle_tool_health_report))
         .route("/evidence/artifacts", post(handle_register_evidence))
+        .route("/evidence/artifacts/:artifact_id/verify", post(handle_verify_evidence))
         .route_layer(middleware::from_fn_with_state(app_state.clone(), agent_login_middleware));
 
     // Admin routes (require X-Admin-Key)
@@ -5159,6 +5418,8 @@ async fn main() {
         .route("/policies", post(handle_store_policy))
         .route("/policies/load-file", post(handle_load_policy_file))
         .route("/revocations", post(handle_revoke))
+        // pulls revocations from the server it is given, so only the administrator may name one
+        .route("/revocations/reconcile", post(handle_reconcile))
         .route("/tenant/:tenant_id/policies", post(handle_store_tenant_policy))
         .route("/config/rate-limit", put(handle_update_rate_limit))
         .route("/tool-health/reset/:tool", post(handle_tool_health_reset))
@@ -5245,6 +5506,44 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => { log_event("info", "shutdown_initiated", json!({"signal": "SIGINT"})); },
         _ = terminate => { log_event("info", "shutdown_initiated", json!({"signal": "SIGTERM"})); },
+    }
+}
+
+#[cfg(test)]
+mod gap_checks {
+    use super::{has_inexact_number, is_public_address};
+    use serde_json::Value;
+
+    #[test]
+    fn only_public_addresses_are_fetched() {
+        for address in ["93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(is_public_address(address.parse().unwrap()), "{}", address);
+        }
+        for address in [
+            "127.0.0.1", "127.9.9.9", "0.0.0.0", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "192.0.0.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1",
+            "fc00::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::1",
+            "2001:0:1::1", "2001:db8::1",
+        ] {
+            assert!(!is_public_address(address.parse().unwrap()), "{}", address);
+        }
+    }
+
+    #[test]
+    fn numbers_that_cannot_be_kept_exactly_are_found() {
+        let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        for exact in [
+            r#"{"n": 18446744073709551615}"#, r#"{"n": -9223372036854775808}"#, r#"{"n": 9007199254740993}"#,
+            r#"{"n": 1.5, "s": "18446744073709551616", "l": [0, -2.25]}"#,
+        ] {
+            assert!(!has_inexact_number(&parse(exact)), "{}", exact);
+        }
+        for inexact in [
+            r#"{"n": 18446744073709551616}"#, r#"{"n": -9223372036854775809}"#, r#"{"a": [{"b": 1e300}]}"#,
+            r#"{"n": 9007199254740993.0}"#,
+        ] {
+            assert!(has_inexact_number(&parse(inexact)), "{}", inexact);
+        }
     }
 }
 

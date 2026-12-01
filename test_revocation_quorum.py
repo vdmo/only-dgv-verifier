@@ -472,7 +472,11 @@ def main():
             bad("Expected divergence between G1 and G3")
 
         # G1 triggers reconciliation against G3
-        st_rec, rec_data = post(b1, "/revocations/reconcile", {"peer": b3})
+        if post(b1, "/revocations/reconcile", {"peer": b3})[0] == 401:
+            ok("reconcile without the admin key is refused")
+        else:
+            bad("reconcile without the admin key was not refused")
+        st_rec, rec_data = post(b1, "/revocations/reconcile", {"peer": b3}, headers={"X-Admin-Key": "admin-1"})
         if (
             st_rec == 200
             and rec_data.get("reconciled") is True
@@ -486,7 +490,7 @@ def main():
             bad("Reconciliation call failed", f"status={st_rec} {rec_data}")
 
         # G3 reconciles with G1 to pull G1's unique record
-        post(b3, "/revocations/reconcile", {"peer": b1})
+        post(b3, "/revocations/reconcile", {"peer": b1}, headers={"X-Admin-Key": "admin-3"})
 
         _, m1_after = get(b1, "/revocations/merkle")
         _, m3_after = get(b3, "/revocations/merkle")

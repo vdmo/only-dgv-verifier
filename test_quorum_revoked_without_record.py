@@ -38,7 +38,7 @@ def new_key():
 
 
 class Peer:
-    """Mock quorum peer. mode: clean | revoked_no_record | revoked_with_record | forged_revoked"""
+    """Mock quorum peer. mode: clean | revoked_no_record | revoked_with_record | forged_revoked | revoked_other_name"""
     def __init__(self, mode):
         self.mode = mode
         self.sk, _, self.vk = new_key()
@@ -59,6 +59,8 @@ class Peer:
                 record = None
                 if peer.mode == "revoked_with_record":
                     record = {"actor_id": actor, "reason": "mock", "revoked_unix_ms": ts, "revoked_by": "mock"}
+                if peer.mode == "revoked_other_name":
+                    record = {"actor_id": "bystander", "reason": "mock", "revoked_unix_ms": ts, "revoked_by": "mock"}
                 out = {"actor_id": actor, "status": status, "record": record,
                        "responder_vk": peer.vk, "nonce": nonce, "timestamp_ms": ts,
                        "signature": sig.hex()}
@@ -109,7 +111,7 @@ def run_scenario(name, modes, quorum_size, port):
             "request_id": f"req-{name}", "agent_id": f"agent-{name}", "workflow": "q-test",
             "tool": "record_fact", "action": "record_fact", "params": {"field": name},
             "justification": "no-record test", "risk_level": "1000", "identity": {}})
-        return st, resp.get("decision", {}), resp
+        return st, resp.get("decision", {}), http("GET", f"{base}/revocations")[1]
     finally:
         proc.terminate(); proc.wait(timeout=5)
         for p in peers: p.stop()
@@ -131,6 +133,11 @@ def main():
     # Revoked WITH record -> deny (existing behaviour, regression guard).
     st, d, _ = run_scenario("withrec", ["clean", "revoked_with_record"], 2, 7963)
     check("revoked-with-record peer -> DENY, no token", d.get("gate_state") == "DENY" and d.get("auth_token") is None, str(d))
+
+    # A record naming somebody else is not stored: the peer's signature does not cover it.
+    st, d, stored = run_scenario("othername", ["clean", "revoked_other_name"], 2, 7965)
+    check("record naming another agent -> NOT allowed", d.get("gate_state") != "ALLOW", str(d))
+    check("record naming another agent is not stored", "bystander" not in json.dumps(stored), str(stored))
 
     # Trust boundary: a FORGED (bad signature) revoked answer is ignored; clean quorum still holds.
     st, d, _ = run_scenario("forged", ["clean", "forged_revoked"], 2, 7964)

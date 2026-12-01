@@ -742,6 +742,14 @@ impl Storage for PostgresStorage {
         Ok(row.get::<i64, _>("cnt"))
     }
 
+    async fn list_approvers(&self, token_id: &str) -> Result<Vec<String>, StorageError> {
+        let rows = sqlx::query("SELECT approver_id FROM approvals WHERE token_id = $1 ORDER BY approver_id")
+            .bind(token_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| r.get::<String, _>("approver_id")).collect())
+    }
+
     async fn register_agent_key(&self, k: AgentKeyRecord) -> Result<(), StorageError> {
         sqlx::query(
             r#"INSERT INTO agent_keys (agent_id, public_key_hex, registered_unix_ms, active)

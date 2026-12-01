@@ -50,8 +50,10 @@ with tempfile.TemporaryDirectory() as work:
                 "DGV_SIGNING_KEY": os.path.join(work, "signing.key")})
     gate = subprocess.Popen([gate_bin()], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
 
-    def call(path, body=None, agent=None):
+    def call(path, body=None, agent=None, admin=False):
         headers = {"Content-Type": "application/json"}
+        if admin:
+            headers["X-Admin-Key"] = ADMIN
         if agent:
             headers["Authorization"] = "Bearer " + login(agent)
         request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers,
@@ -84,7 +86,7 @@ with tempfile.TemporaryDirectory() as work:
         status, reply = register(artifact(b"report", artifact_id="forged", registered_by="auditor"), "intruder")
         expect("registering under another agent's name is refused",
                status == 403 and reply.get("error") == "registered_by_mismatch", (status, reply))
-        expect("nothing was stored", call("/evidence/artifacts/forged", agent="auditor")[0] == 404)
+        expect("nothing was stored", call("/evidence/artifacts/forged", admin=True)[0] == 404)
 
         status, reply = register(artifact(b"original", artifact_id="report-1"), "auditor")
         expect("an agent registers its own evidence", status == 201, (status, reply))
@@ -97,6 +99,16 @@ with tempfile.TemporaryDirectory() as work:
                    status == 409 and reply.get("error") == "artifact_already_registered", (status, reply))
         after = call("/evidence/artifacts/report-1", agent="auditor")[1]
         expect("the original is unchanged", after == stored, (stored, after))
+
+        for path in ("/evidence/artifacts/report-1", "/evidence/artifacts/report-1/slsa", "/session/auditor"):
+            expect(f"{path} is closed without a login or key", call(path)[0] == 401)
+            expect(f"{path} is closed to another agent", call(path, agent="intruder")[0] == 403)
+            expect(f"{path} is open to its owner and the administrator",
+                   call(path, agent="auditor")[0] == 200 and call(path, admin=True)[0] == 200)
+        listed = {who: json.dumps(call("/evidence/artifacts", agent=who)[1]) for who in ("auditor", "intruder")}
+        expect("an agent's list holds only its own evidence",
+               "report-1" in listed["auditor"] and "report-1" not in listed["intruder"], listed)
+        expect("the list is closed without a login or key", call("/evidence/artifacts")[0] == 401)
 
         expect("without a login nothing is registered", register(artifact(b"anonymous"))[0] == 401)
     finally:

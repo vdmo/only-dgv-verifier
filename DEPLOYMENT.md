@@ -50,6 +50,9 @@ Set `DGV_JWT_ISSUER` and `DGV_JWT_AUDIENCE` alongside any mode. When any JWT
 variable is set, `/govern` and `/execute` require `Authorization: Bearer`
 whose `sub` is the acting `agent_id`.
 
+An agent's recent actions, evidence and delegations can be read with `X-Export-Key`, `X-Admin-Key`, or the login of
+an agent that is a party to the record.
+
 ## 2. Bring it up
 
 ```bash
@@ -112,6 +115,9 @@ multi-node:
   fails closed and refuses execution.
 - Set `DGV_ANTI_ENTROPY_SECS=30` to enable automated 16-bucket Merkle prefix tree
   reconciliation between peers, eliminating partition divergence automatically.
+- A peer's confirmation counts only if its key is in `DGV_GOSSIP_KEYS`. With quorum peers and no listed keys,
+  nothing is confirmed.
+- `POST /revocations/reconcile` needs the `X-Admin-Key` header.
 - `DGV_PARTITION_POLICY=fail_closed` is the default and the production
   answer — a node that cannot reach storage or quorum denies rather than guesses.
 

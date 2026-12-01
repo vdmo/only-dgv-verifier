@@ -483,6 +483,8 @@ paths:
         Compares local Merkle prefix tree with peer's tree, identifies differing buckets,
         pulls missing records and pushes local records. Eliminates partition divergence automatically.
       operationId: revocationsReconcile
+      security:
+        - adminKey: []
       requestBody:
         required: true
         content:

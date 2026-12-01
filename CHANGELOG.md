@@ -1,5 +1,59 @@
 # Changes
 
+## 1 December 2026: revocation, approvals, read access, evidence, logins, delegation records. Upgrade now
+
+**Affected:** gates built from commit `0ca1899` or earlier.
+
+Rebuild from the current `main`, then replace the running container
+(`docker compose -f docker-compose.gate.yml up -d --build gate`), or restart the gate if you run it without Docker.
+Read "Changes your code and setup may need" first. No database migration is needed. **Coming from `c948d20` or
+earlier, you must also save your policies again:** see the 30 November fourth round below.
+
+| What could happen before | Now |
+|---|---|
+| Anyone who could reach the gate, with no key or login, could revoke any agent by asking the gate to reconcile with a server of their choosing. The gate connected to whatever address was given. | `POST /revocations/reconcile` needs the admin key. |
+| A revoked identity could still approve, and an approval counted after its approver was revoked. | Refused: `403 approver_revoked`. Approvers are checked again when the action runs. |
+| With quorum peers set and no `DGV_GOSSIP_KEYS`, a confirmation signed by any key counted. | Only a listed key counts. |
+| A revocation record sent with a quorum answer was stored even if it named a different agent. | Stored only if it names the agent asked about. |
+| Anyone, without any credential, could read an agent's recent actions, filed evidence including its contents, and who had delegated to whom. | Needs the export or admin key, or the login of an agent that is a party to the record. |
+| A signed-in agent could make the evidence check connect to the gate's own machine, and the check followed redirects. | Only public addresses are fetched, without redirects or proxy. The check is limited to the evidence's owner or a key holder. |
+| With an issuer or audience configured, a login that left it out was accepted. | Both are required when configured. |
+| After any delegation, the exported log failed offline verification and replay. | Delegations are hashed and signed like other decisions. |
+| Another signed-in agent that learned a deferred request's identifier could have it decided, and receive the answer. | Only the requester can: `403 requester_mismatch`. |
+| A whole number beyond 64 bits was rounded, so an approval for one value also covered its neighbours. | Refused: `number_not_exact`. |
+
+### If you cannot upgrade yet
+
+Block `POST /revocations/reconcile` and requests to `/session/`, `/evidence/` and `/delegations/` at your proxy or
+firewall (this also stops agents filing evidence), and set `DGV_GOSSIP_KEYS` if you use quorum peers. These
+workarounds follow from the code and have not been tested.
+
+### Changes your code and setup may need
+
+- **Quorum:** list every peer's verifying key in `DGV_GOSSIP_KEYS`. Without it no peer answer counts, so requests that
+  need a quorum are deferred or refused.
+- **Reconciliation:** send `X-Admin-Key` with `POST /revocations/reconcile`.
+- **Reading records:** `GET /session/{agent}`, `GET /evidence/artifacts...` and `GET /delegations/{token}` need
+  `X-Export-Key`, `X-Admin-Key`, or the login of a party. A signed-in agent's evidence list holds only its own items.
+  Agents that read each other's evidence need a key.
+- **Evidence checks:** references to private or internal addresses are refused
+  (`content_ref_address_not_allowed`). Check those yourself.
+- **Logins:** if `DGV_JWT_ISSUER`, `DGV_JWT_AUDIENCE` or OIDC discovery is in use, every login must carry the matching
+  `iss` and `aud`.
+- **Numbers:** send whole numbers beyond 64 bits, and decimals beyond 9007199254740991 either side of zero, as text.
+  This includes values written like `1e20`.
+- If you implement the `Storage` trait yourself, add `list_approvers`.
+
+### Limits
+
+- Delegations recorded before the upgrade stay in the log and still fail verification.
+- Decimals with very many digits are still rounded.
+- Reconciliation trusts unsigned records from the peers the administrator configures or names.
+- Cross-origin requests are allowed unless `DGV_CORS_ORIGINS` is set.
+
+The new checks are in `test_evidence_registration.py`, `test_quorum_revoked_without_record.py`,
+`test_revocation_quorum.py` and the gate's `gap_checks` unit tests.
+
 ## 30 November 2026, fourth round: tenants, stored policies, tool reports. Upgrade, then save your policies again
 
 > **After upgrading, the gate approves nothing until each policy has been saved again.** Policies saved by an older
