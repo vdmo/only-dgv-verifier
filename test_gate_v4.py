@@ -461,6 +461,7 @@ def main():
             "tool": "sensitive_tool", "action": "write",
             "script": 'harmony(1e-12)\nbind_authority("a", "agent", "sensitive_tool")\nresidual()',
             "min_approvals": 1,
+            "approvers": ["verified-approver", "different-approver"],
         }, admin_key=ADMIN_KEY)
 
         def get_token():

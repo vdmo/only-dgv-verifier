@@ -256,7 +256,7 @@ def main():
             assert code == 200
 
             # List versions — should have both, v2 active
-            code, resp = get("/policies/versioned_tool/act/versions")
+            code, resp = get("/policies/versioned_tool/act/versions", admin_key=ADMIN_KEY)
             assert code == 200
             versions = resp["versions"]
             assert len(versions) == 2
@@ -275,11 +275,11 @@ def main():
             assert code == 200 and resp["rolled_back"] is True
 
             # Now v1 should be active again
-            code, resp = get("/policies/versioned_tool/act")
+            code, resp = get("/policies/versioned_tool/act", admin_key=ADMIN_KEY)
             assert resp["policy_version"] == "v1"
 
             # And versions show v1 active, v2 inactive
-            code, resp = get("/policies/versioned_tool/act/versions")
+            code, resp = get("/policies/versioned_tool/act/versions", admin_key=ADMIN_KEY)
             active = [v for v in resp["versions"] if v["active"]]
             assert len(active) == 1 and active[0]["policy_version"] == "v1"
         test("policy rollback reactivates previous version", t_policy_rollback)

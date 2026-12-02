@@ -1,5 +1,49 @@
 # Changes
 
+## [date]: parallel requests, approvals, policy changes, logging. Upgrade now
+
+**Affected:** gates built from commit `21c1a19` or earlier.
+
+**The database changes:** the gate adds a `tool_circuits` table and two policy columns at start-up. Back up the database
+first.
+
+| What could happen before | Now |
+|---|---|
+| On SQLite, requests arriving together were not all recorded: some refusals were missing from the log and some allowed requests were refused. | Every decision is recorded. |
+| On SQLite, the rate limit could be passed by sending requests together. | The limit holds. A limit of 0 allows none. |
+| A deferred request whose request id had been used before was not recorded. | Recorded under the gate's own identifier. |
+| A token approved before a policy change still ran. | Refused: `policy_changed_since_approval`. Saving the same rules again keeps approvals. |
+| Any signed-in agent could approve. | Only identities the policy lists: `403 approver_not_listed`. |
+| The budget was checked only against the declared amount. | A policy may name the detail holding the amount; it must be there and match. |
+| A delegated action could leave a detail out. | Every detail must be kept; a list may only lose whole entries. |
+| Anyone could read policy rules. | Needs the export or admin key. |
+| An unreachable outside checker was skipped, and values such as `yes` were silently ignored. | It refuses unless `DGV_SEMANTIC_FAIL_CLOSED=0`. Unknown values stop the start. |
+| If requests could not be counted, the rate limit was skipped. | Refused. |
+| Cross-origin requests were allowed from anywhere. | Allowed only from `DGV_CORS_ORIGINS`. |
+| Expired logins were accepted for up to a minute. | Five seconds (`DGV_JWT_LEEWAY_SECONDS`). |
+| A closed tool reopened on restart, and earlier approvals for it still ran. | It stays closed and runs nothing until the cooldown passes or an administrator resets it. |
+| Approvals, uses and revocations were not in the decision log. | Recorded as `EVENT` records, including refused uses and approvals. A use or approval that cannot be recorded does not count. |
+| A request whose action details were a list, text or number was approved. | Refused: `400 params_must_be_an_object`. |
+| Reading the exported log a page at a time (`after`, `next_after`) could skip records made in the same millisecond. | A page ends only after the last millisecond it reaches, so it can hold slightly more than `limit` records. |
+
+### Changes your code and setup may need
+
+- Save every policy that requires approvals again, with `approvers` listing at least as many identities as
+  `min_approvals`. Until then it approves nothing (`approvers_not_listed`).
+- `/policies/load-file` cannot set approvals or approvers.
+- Send the export or admin key to read `/policies/...`.
+- Set `DGV_CORS_ORIGINS` if a web page calls the gate. `*` restores the old behaviour.
+- Delegate with every detail present.
+- If you rely on an outside checker being optional, set `DGV_SEMANTIC_FAIL_CLOSED=0`.
+- Anything that reads the exported log must accept records whose `gate_state` is `EVENT`.
+- The export returns 500 records by default (`limit`, up to 2000). Read longer logs with `next_after`.
+- Keep login lifetimes and server clocks in step.
+- Approvals not yet used at the moment of upgrade are refused; request them again.
+- If you implement the `Storage` trait yourself, add `get_decision_issued_at`, `save_tool_circuit` and
+  `list_tool_circuits`, and store `approvers` and `amount_param`.
+- Delegations recorded before 1 December 2026 still fail offline verification.
+
+
 ## 1 December 2026: revocation, approvals, read access, evidence, logins, delegation records. Upgrade now
 
 **Affected:** gates built from commit `0ca1899` or earlier.

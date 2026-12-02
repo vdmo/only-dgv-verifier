@@ -182,7 +182,7 @@ def main():
         pexp = gov["decision"]["auth_token"]["expires_unix_ms"]
         ok("root token issued")
 
-        child_params = {"to": ["a@x.com"], "subject": "hi"}
+        child_params = {"to": ["a@x.com"], "subject": "hi", "urgent": True}
         resp = client.delegate(
             parent_token_id=tok, delegator_id="orch", delegatee_id="w1",
             delegator_signing_key_hex=orch_sk,

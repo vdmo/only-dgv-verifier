@@ -229,7 +229,7 @@ paths:
     get:
       tags: [Policies]
       summary: Get active policy
-      description: Get the active governance policy for a tool+action pair.
+      description: Get the active governance policy for a tool+action pair. Requires the export or admin key.
       operationId: getPolicy
       parameters:
         - name: tool
@@ -249,6 +249,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PolicyRecord'
+        '401':
+          description: Export or admin key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '404':
           description: No active policy
           content:
@@ -1146,6 +1152,17 @@ components:
           type: integer
           default: 0
           description: Minimum justification length in characters (0 = no minimum)
+        approvers:
+          type: array
+          items: {type: string}
+          description: >-
+            Identities that may approve. Needs at least min_approvals distinct entries (400 otherwise).
+            Part of the signed policy: changing it cancels approvals not yet used.
+        amount_param:
+          type: string
+          description: >-
+            Name of the detail in params that holds the amount. When set, it must be present and equal the
+            declared amount (amount_missing, amount_mismatch).
 
     StorePolicyResponse:
       type: object

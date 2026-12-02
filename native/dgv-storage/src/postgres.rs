@@ -148,6 +148,10 @@ impl PostgresStorage {
             "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS parent_token_id TEXT",
             "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS delegation_depth BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE decisions ADD COLUMN IF NOT EXISTS parent_decision_hash TEXT",
+            "ALTER TABLE policies ADD COLUMN IF NOT EXISTS approvers TEXT",
+            "ALTER TABLE policies ADD COLUMN IF NOT EXISTS amount_param TEXT",
+            "ALTER TABLE tenant_policies ADD COLUMN IF NOT EXISTS approvers TEXT",
+            "ALTER TABLE tenant_policies ADD COLUMN IF NOT EXISTS amount_param TEXT",
             r#"CREATE TABLE IF NOT EXISTS decision_chain_tail (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 latest_decision_hash TEXT
@@ -191,6 +195,12 @@ impl PostgresStorage {
                 created_unix_ms BIGINT NOT NULL,
                 expires_unix_ms BIGINT NOT NULL,
                 resolved BOOLEAN NOT NULL DEFAULT FALSE
+            )"#,
+            r#"CREATE TABLE IF NOT EXISTS tool_circuits (
+                tool TEXT PRIMARY KEY,
+                consecutive_failures BIGINT NOT NULL,
+                opened_at_ms BIGINT,
+                circuit_open BOOLEAN NOT NULL
             )"#,
             r#"CREATE TABLE IF NOT EXISTS verification_events (
                 id TEXT PRIMARY KEY,
@@ -309,6 +319,57 @@ impl Storage for PostgresStorage {
             })),
             None => Ok(None),
         }
+    }
+
+    async fn get_decision_issued_at(&self, decision_hash: &str, created_unix_ms: i64) -> Result<Option<DecisionRecord>, StorageError> {
+        let row = sqlx::query("SELECT * FROM decisions WHERE decision_hash = $1 AND created_unix_ms = $2 LIMIT 1")
+            .bind(decision_hash)
+            .bind(created_unix_ms)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(DecisionRecord {
+                run_id: r.get("run_id"),
+                request_id: r.get("request_id"),
+                decision_hash: r.get("decision_hash"),
+                gate_state: r.get("gate_state"),
+                reason_codes: r.get("reason_codes"),
+                replay_inputs: r.get("replay_inputs"),
+                signature: r.get("signature"),
+                created_unix_ms: r.get("created_unix_ms"),
+                parent_decision_hash: r.get("parent_decision_hash"),
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_tool_circuit(&self, c: crate::ToolCircuitRecord) -> Result<(), StorageError> {
+        sqlx::query(
+            r#"INSERT INTO tool_circuits (tool, consecutive_failures, opened_at_ms, circuit_open)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (tool) DO UPDATE SET consecutive_failures = excluded.consecutive_failures,
+                 opened_at_ms = excluded.opened_at_ms, circuit_open = excluded.circuit_open"#,
+        )
+        .bind(&c.tool)
+        .bind(c.consecutive_failures)
+        .bind(c.opened_at_ms)
+        .bind(c.circuit_open)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_tool_circuits(&self) -> Result<Vec<crate::ToolCircuitRecord>, StorageError> {
+        let rows = sqlx::query("SELECT * FROM tool_circuits").fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::ToolCircuitRecord {
+                tool: r.get("tool"),
+                consecutive_failures: r.get("consecutive_failures"),
+                opened_at_ms: r.get("opened_at_ms"),
+                circuit_open: r.get("circuit_open"),
+            })
+            .collect())
     }
 
     async fn list_decisions_chained(&self, after_unix_ms: i64, limit: i64) -> Result<Vec<DecisionRecord>, StorageError> {
@@ -448,8 +509,8 @@ impl Storage for PostgresStorage {
             .await?;
         sqlx::query(
             r#"INSERT INTO policies
-               (policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length)
-               VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9)"#,
+               (policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length, approvers, amount_param)
+               VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8, $9, $10, $11)"#,
         )
         .bind(&p.policy_id)
         .bind(&p.tool)
@@ -460,6 +521,8 @@ impl Storage for PostgresStorage {
         .bind(&p.signature)
         .bind(p.min_approvals)
         .bind(p.min_justification_length)
+        .bind(serde_json::to_string(&p.approvers).unwrap_or_default())
+        .bind(&p.amount_param)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -483,6 +546,10 @@ impl Storage for PostgresStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })),
             None => Ok(None),
         }
@@ -515,6 +582,10 @@ impl Storage for PostgresStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })
             .collect())
     }
@@ -557,6 +628,10 @@ impl Storage for PostgresStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })
             .collect())
     }
@@ -649,6 +724,9 @@ impl Storage for PostgresStorage {
         }
 
         // Insert new record for this window (or increment if it already exists)
+        if max_count < 1 {
+            return Ok(false);
+        }
         let result = sqlx::query(
             r#"INSERT INTO rate_limits (key, window_start_ms, count, max_count, window_ms)
                VALUES ($1, $2, 1, $3, $4)
@@ -675,8 +753,8 @@ impl Storage for PostgresStorage {
             .await?;
         sqlx::query(
             r#"INSERT INTO tenant_policies
-               (tenant_id, policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, $9, $10)"#,
+               (tenant_id, policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length, approvers, amount_param)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, $9, $10, $11, $12)"#,
         )
         .bind(tenant_id)
         .bind(&p.policy_id)
@@ -688,6 +766,8 @@ impl Storage for PostgresStorage {
         .bind(&p.signature)
         .bind(p.min_approvals)
         .bind(p.min_justification_length)
+        .bind(serde_json::to_string(&p.approvers).unwrap_or_default())
+        .bind(&p.amount_param)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -712,6 +792,10 @@ impl Storage for PostgresStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })),
             None => Ok(None),
         }

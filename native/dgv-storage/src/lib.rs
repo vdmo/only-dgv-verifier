@@ -89,6 +89,12 @@ pub struct PolicyRecord {
     pub min_approvals: i64,
     /// Minimum justification length in characters (0 = no minimum)
     pub min_justification_length: i64,
+    /// Who may approve. A policy that needs approvals must name at least that many.
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    /// The detail that holds the amount: it must be there and equal the declared amount.
+    #[serde(default)]
+    pub amount_param: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,8 +319,23 @@ pub trait Storage: Send + Sync {
         api_key_id: Option<&str>,
     ) -> Result<VerificationUsageSummary, StorageError>;
 
+    // Tool circuit breakers
+    async fn save_tool_circuit(&self, c: ToolCircuitRecord) -> Result<(), StorageError>;
+    async fn list_tool_circuits(&self) -> Result<Vec<ToolCircuitRecord>, StorageError>;
+    /// The decision with this hash that was made at this moment: the one a token was issued from.
+    async fn get_decision_issued_at(&self, decision_hash: &str, created_unix_ms: i64) -> Result<Option<DecisionRecord>, StorageError>;
+
     // Health
     async fn ping(&self) -> Result<(), StorageError>;
+}
+
+/// A tool's circuit breaker, kept so that a restart does not reopen a closed tool.
+#[derive(Debug, Clone)]
+pub struct ToolCircuitRecord {
+    pub tool: String,
+    pub consecutive_failures: i64,
+    pub opened_at_ms: Option<i64>,
+    pub circuit_open: bool,
 }
 
 #[derive(Debug)]
