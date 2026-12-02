@@ -45,7 +45,9 @@ def put(path, body, admin_key=None):
         return e.code, json.loads(e.read())
 
 def get(path):
-    req = urllib.request.Request(f"{GATE_URL}{path}")
+    # policy rules need the admin key
+    headers = {"X-Admin-Key": ADMIN_KEY} if path.startswith("/policies/") else {}
+    req = urllib.request.Request(f"{GATE_URL}{path}", headers=headers)
     try:
         with urllib.request.urlopen(req) as resp:
             return resp.status, json.loads(resp.read())

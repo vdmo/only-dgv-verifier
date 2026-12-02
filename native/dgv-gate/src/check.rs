@@ -29,10 +29,11 @@ struct Policy {
     action: String,
     script: String,
     policy_version: Option<String>,
-    /// Approvals decide when a token may be used, not the verdict: accepted so a policy can be pasted as it is.
-    #[allow(dead_code)]
+    /// A policy that needs approvals must name that many approvers, or it refuses.
     min_approvals: Option<i64>,
     min_justification_length: Option<i64>,
+    approvers: Option<Vec<String>>,
+    amount_param: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +47,9 @@ struct Case {
     agent_id: String,
     #[serde(default)]
     justification: String,
+    /// The action's details, for a policy that names where the amount is.
+    #[serde(default)]
+    params: Value,
     /// Earlier actions of this agent, newest first, as the script sees them.
     #[serde(default)]
     session_actions: Vec<Value>,
@@ -78,13 +82,16 @@ fn judge(case: &Case, policy: Option<&Policy>) -> Result<(String, Vec<String>), 
             "script_sha256": sha256_hex(&p.script),
             "policy_version": p.policy_version,
             "min_justification_length": p.min_justification_length.unwrap_or(0),
+            "min_approvals": p.min_approvals.unwrap_or(0),
+            "approvers": p.approvers.clone().unwrap_or_default(),
+            "amount_param": p.amount_param,
         })),
         "session_context": {
             "session_action_count": case.session_actions.len(),
             "session_actions": case.session_actions,
         },
     });
-    replay::reevaluate(&basis, &json!({"tool": case.tool, "action": case.action, "params": {}}))
+    replay::reevaluate(&basis, &json!({"tool": case.tool, "action": case.action, "params": case.params}))
 }
 
 fn unusable(why: String) -> i32 {

@@ -372,7 +372,7 @@ struct AppState {
     /// justification + action context and expects {allowed, reason, confidence}.
     /// The gate itself performs no LLM analysis; this is a pluggable hook.
     semantic_verifier_url: Option<String>,
-    /// If true, deny when the semantic verifier is unreachable (default false).
+    /// If true (the default), deny when the semantic verifier is unreachable or unreadable.
     semantic_fail_closed: bool,
     /// Partition policy — what a revocation check returning a storage *error*
     /// means. `fail_closed` (default) denies: a gate that cannot verify
@@ -746,6 +746,7 @@ async fn early_deny(
         }
     } else {
         EARLY_DENIALS_UNPERSISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_refusals_not_recorded(app).await;
     }
 
     let decision = DecisionReturned {
@@ -770,6 +771,79 @@ async fn early_deny(
             verifying_key: hex::encode(app.keys.vk.to_bytes()),
         }),
     )
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+
+/// Writes something that happened besides a verdict into the same signed chain: an approval, a use of a token, a
+/// revocation, or that refusals stopped being recorded. Its state is "EVENT": it is not a verdict.
+async fn record_event(app: &AppState, reason: String, tool: &str, action: &str, mut basis: Value) -> Result<(), StorageError> {
+    let run_id = unique_run_id();
+    let request_id = format!("event:{}", run_id);
+    let reason_codes = vec![reason];
+    let decision_hash = compute_decision_hash(&request_id, "EVENT", &reason_codes, tool, action, &json!({}));
+    let signature = app.keys.sign_decision(&decision_hash);
+    basis["stage"] = json!("event");
+    let inputs = json!({"tool": tool, "action": action, "params": {}, "agent_id": basis["agent_id"].clone()});
+    let inputs = with_basis(&app.keys, &decision_hash, basis, inputs);
+    let written = app
+        .storage
+        .store_decision(DecisionRecord {
+            run_id,
+            request_id,
+            decision_hash,
+            gate_state: "EVENT".to_string(),
+            reason_codes: serde_json::to_string(&reason_codes).unwrap_or_default(),
+            replay_inputs: inputs.to_string(),
+            signature,
+            created_unix_ms: now_unix_ms(),
+            parent_decision_hash: None,
+        })
+        .await;
+    if let Err(ref e) = written {
+        DECISIONS_UNPERSISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        log_event("error", "event_persist_failed", json!({"error": e.to_string()}));
+    }
+    written
+}
+
+/// Refusals the cap has left out since the log last said how many.
+static REFUSALS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Once the minute that left refusals out is over, the log says how many.
+async fn report_refusals_left_out(app: &AppState) {
+    let window = EARLY_DENIAL_WINDOW.lock().unwrap().0;
+    if now_unix_ms() - window < 60_000 {
+        return;
+    }
+    let count = REFUSALS_LEFT_OUT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if count > 0 {
+        let reason = format!("refusals_left_out: {}", count);
+        if record_event(app, reason, "", "", json!({"window_start_unix_ms": window})).await.is_err() {
+            REFUSALS_LEFT_OUT.fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// The first time in a minute that the cap leaves a refusal out, the log says so.
+async fn note_refusals_not_recorded(app: &AppState) {
+    static MARKED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+    REFUSALS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let window = EARLY_DENIAL_WINDOW.lock().unwrap().0;
+    if MARKED.swap(window, std::sync::atomic::Ordering::SeqCst) != window {
+        let _ = record_event(app, "refusals_not_recorded: over the per-minute cap".to_string(), "", "",
+                             json!({"window_start_unix_ms": window})).await;
+    }
+}
+
+/// A refusal any caller can cause at will is recorded within the same per-minute cap as early refusals.
+async fn record_refusal_event(app: &AppState, reason: String, tool: &str, action: &str, basis: Value) {
+    if !early_denial_persist_allowed(now_unix_ms()) {
+        EARLY_DENIALS_UNPERSISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_refusals_not_recorded(app).await;
+    } else if record_event(app, reason, tool, action, basis).await.is_err() {
+        EARLY_DENIALS_UNPERSISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 // ── Decision-export access control ───────────────────────────────────────────
@@ -980,6 +1054,8 @@ async fn verify_jwt(
         validation.validate_aud = false;
     }
     validation.validate_exp = true;
+    // clocks differ a little; the library's own allowance is a minute
+    validation.leeway = std::env::var("DGV_JWT_LEEWAY_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     // A claim that is only compared when present can be left out: require whatever is configured.
     let mut required = vec!["exp"];
     if config.issuer.is_some() {
@@ -1038,8 +1114,10 @@ fn policy_message(
     script: &str,
     approvals_needed: i64,
     justification_needed: i64,
+    approvers: &[String],
+    amount_param: Option<&str>,
 ) -> String {
-    let body = json!({
+    let mut body = json!({
         "tenant_id": tenant,
         "tool": policy_tool,
         "action": policy_action,
@@ -1047,6 +1125,12 @@ fn policy_message(
         "min_approvals": approvals_needed,
         "min_justification_length": justification_needed,
     });
+    if !approvers.is_empty() {
+        body["approvers"] = json!(approvers);
+    }
+    if let Some(field) = amount_param {
+        body["amount_param"] = json!(field);
+    }
     let canonical = serde_jcs::to_string(&body).unwrap_or_else(|_| body.to_string());
     format!("dgv-policy-v2:{}", sha256_hex(&canonical))
 }
@@ -1119,6 +1203,22 @@ async fn handle_govern(
         }
     }
 
+    // The details of an action are named fields. A list, text or number there cannot be matched against a token,
+    // narrowed by a delegation or checked against an amount field.
+    if !p.params.is_object() {
+        p.params = json!({});
+        return early_deny(
+            &app,
+            &p,
+            unique_run_id(),
+            vec!["params_must_be_an_object".to_string()],
+            0,
+            StatusCode::BAD_REQUEST,
+            app.jwt_config.is_some(),
+        )
+        .await;
+    }
+
     if has_inexact_number(&p.params) {
         // recorded without the values: they are not what was sent
         p.params = json!({});
@@ -1137,6 +1237,10 @@ async fn handle_govern(
     let request_id = p.request_id.clone();
     let run_id = unique_run_id();
     let now = now_unix_ms();
+
+    // A safety check that could not be made. It refuses once revocation has been looked at, so that an unreadable
+    // revocation list is still reported as exactly that.
+    let mut unverifiable: Option<&str> = None;
 
     // 0. Rate limiting (per agent+tool)
     let rl_enabled = { app.rate_limit.read().unwrap().enabled };
@@ -1158,8 +1262,11 @@ async fn handle_govern(
                 .await;
             }
             Err(e) => {
-                // Storage error — fail open for rate limiting (log but continue)
                 log_event("warn", "rate_limit_check_failed", json!({"error": e.to_string()}));
+                // a limit that cannot be counted is not a limit that was kept
+                if app.partition_fail_closed {
+                    unverifiable = Some("rate_limit_unavailable");
+                }
             }
             Ok(true) => {} // allowed
         }
@@ -1243,6 +1350,27 @@ async fn handle_govern(
             }
         }
     };
+    // Only for an agent known not to be revoked: when revocations cannot be read, that is the answer to give.
+    if revocation.is_none() {
+        // another gate on the same database may have closed the tool
+        match refresh_circuit(&app, &p.tool).await {
+            Err(e) => {
+                log_event("warn", "circuit_state_unreadable", json!({"error": e.to_string()}));
+                if app.partition_fail_closed {
+                    unverifiable = Some("circuit_state_unavailable");
+                }
+            }
+            Ok(()) if tool_is_closed(&app, &p.tool) => {
+                let reason = format!("circuit_breaker_open: tool {} disabled after repeated failures", p.tool);
+                return early_deny(&app, &p, run_id, vec![reason], 0, StatusCode::OK, true).await;
+            }
+            Ok(()) => {}
+        }
+        if let Some(reason) = unverifiable {
+            return early_deny(&app, &p, run_id, vec![reason.to_string()], 0, StatusCode::SERVICE_UNAVAILABLE, true)
+                .await;
+        }
+    }
     return evaluate_and_finalize(
         &app,
         &p,
@@ -1326,6 +1454,8 @@ async fn evaluate_and_finalize(
                 "min_approvals": pol.min_approvals,
                 "min_justification_length": pol.min_justification_length,
                 "signed": pol.signature.is_some(),
+                "approvers": pol.approvers,
+                "amount_param": pol.amount_param,
             });
         } else if app.allow_unpolicied {
             basis["unpolicied_allowed"] = json!(true);
@@ -1343,6 +1473,8 @@ async fn evaluate_and_finalize(
                 &pol.script,
                 pol.min_approvals,
                 pol.min_justification_length,
+                &pol.approvers,
+                pol.amount_param.as_deref(),
             );
             let signed = pol.signature.as_deref().is_some_and(|sig| app.keys.verify_signature(&message, sig));
             if !signed {
@@ -1369,11 +1501,22 @@ async fn evaluate_and_finalize(
             }
         }
 
+        if let Some(ref pol) = policy {
+            if pol.min_approvals > 0 && distinct(&pol.approvers) < pol.min_approvals {
+                break 'decide deny("approvers_not_listed".to_string(), policy_min_approvals);
+            }
+            if let Some(ref field) = pol.amount_param {
+                if let Some(reason) = amount_refusal(&p.params, field, &p.risk_level) {
+                    break 'decide deny(reason, policy_min_approvals);
+                }
+            }
+        }
+
         // Semantic justification verification — pluggable external verifier.
         // The gate performs no LLM analysis itself; if DGV_SEMANTIC_VERIFIER_URL
         // is configured, the justification + action context is POSTed to it and
-        // the verdict is enforced. Fail-open by default (recorded in reason
-        // codes); set DGV_SEMANTIC_FAIL_CLOSED=1 to deny on unavailability.
+        // the verdict is enforced. Closed by default: an unreachable or unreadable
+        // verifier refuses; DGV_SEMANTIC_FAIL_CLOSED=0 lets the request through.
         let mut semantic_denial: Option<Vec<String>> = None;
         if let Some(ref url) = app.semantic_verifier_url {
             let client = reqwest::Client::builder()
@@ -1849,7 +1992,7 @@ async fn handle_resolve(
             pending.tenant_id.as_deref(),
             pending.context_hash.as_deref(),
             pending.request_id.clone(),
-            pending.request_id.clone(),
+            unique_run_id(),
             now,
             revocation,
         )
@@ -1867,6 +2010,7 @@ async fn handle_resolve(
             let reason_codes = vec![format!("quorum_pending: {}", e)];
             let decision_hash = compute_decision_hash(&pending.request_id, "DEFER", &reason_codes, &pending.tool, &pending.action, &p.params);
             let signature = app.keys.sign_decision(&decision_hash);
+            let run_id = unique_run_id();
             let decision = DecisionReturned {
                 request_id: pending.request_id.clone(),
                 gate_state: "DEFER".to_string(),
@@ -1874,7 +2018,7 @@ async fn handle_resolve(
                 approvals_required: 0,
                 approvals_received: 0,
                 auth_token: None,
-                run_id: pending.request_id.clone(),
+                run_id: run_id.clone(),
                 decision_hash,
                 counterfactual: None,
                 pending_token: Some(pending_token.clone()),
@@ -1884,7 +2028,7 @@ async fn handle_resolve(
                 StatusCode::OK,
                 Json(GovernResponse {
                     decision,
-                    evidence_pack_id: pending.request_id.clone(),
+                    evidence_pack_id: run_id,
                     signature,
                     verifying_key: hex::encode(app.keys.vk.to_bytes()),
                 }),
@@ -1902,7 +2046,7 @@ async fn handle_resolve(
         pending.tenant_id.as_deref(),
         pending.context_hash.as_deref(),
         pending.request_id.clone(),
-        pending.request_id.clone(),
+        unique_run_id(),
         now,
         revocation,
     )
@@ -1929,11 +2073,36 @@ struct ExecuteResponse {
     run_id: String,
 }
 
+/// POST /execute. Every outcome goes into the log; a use is recorded before the caller is told it may act.
 async fn handle_execute(
     State(app): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ExecuteRequest>,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<ExecuteResponse>) {
+    let (token_id, executor) = (req.token_id.clone(), req.executor_id.clone());
+    let (tool, action) = (req.tool.clone(), req.action.clone());
+    let (status, Json(mut answer)) = decide_execute(State(app.clone()), headers, Json(req)).await;
+    let basis = json!({"agent_id": executor, "token_id": token_id, "run_id": answer.run_id});
+    if answer.allowed {
+        if record_event(&app, "token_used".to_string(), &tool, &action, basis).await.is_err()
+            && app.partition_fail_closed {
+            answer.allowed = false;
+            answer.deny_reason = Some("use_not_recorded".to_string());
+            answer.receipt = json!({"run_id": answer.run_id, "verified": false});
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(answer));
+        }
+    } else {
+        let reason = format!("use_refused: {}", answer.deny_reason.as_deref().unwrap_or(""));
+        record_refusal_event(&app, reason, &tool, &action, basis).await;
+    }
+    (status, Json(answer))
+}
+
+async fn decide_execute(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ExecuteRequest>,
+) -> (StatusCode, Json<ExecuteResponse>) {
     let now = now_unix_ms();
     let run_id = unique_run_id();
 
@@ -1979,6 +2148,17 @@ async fn handle_execute(
             }
             Err(e) => {
                 log_event("warn", "rate_limit_check_failed", json!({"error": e.to_string()}));
+                if app.partition_fail_closed {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(ExecuteResponse {
+                            allowed: false,
+                            deny_reason: Some("rate_limit_unavailable".to_string()),
+                            receipt: json!({"run_id": run_id, "verified": false}),
+                            run_id,
+                        }),
+                    );
+                }
             }
             Ok(true) => {}
         }
@@ -2201,6 +2381,46 @@ async fn handle_execute(
         }
     }
 
+    // The policy the approval was given under must still say the same.
+    let listed = match approval_policy_still_holds(&app, &token).await {
+        Ok(listed) => listed,
+        Err((status, reason)) => {
+            return (
+                status,
+                Json(ExecuteResponse {
+                    allowed: false,
+                    deny_reason: Some(reason.to_string()),
+                    receipt: json!({"run_id": run_id, "verified": false}),
+                    run_id,
+                }),
+            );
+        }
+    };
+
+    // A tool closed after failures runs nothing, whenever the approval was given.
+    if refresh_circuit(&app, &token.tool).await.is_err() && app.partition_fail_closed {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ExecuteResponse {
+                allowed: false,
+                deny_reason: Some("circuit_state_unavailable".to_string()),
+                receipt: json!({"run_id": run_id, "verified": false}),
+                run_id,
+            }),
+        );
+    }
+    if tool_is_closed(&app, &token.tool) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ExecuteResponse {
+                allowed: false,
+                deny_reason: Some("circuit_breaker_open".to_string()),
+                receipt: json!({"run_id": run_id, "verified": false}),
+                run_id,
+            }),
+        );
+    }
+
     // 6b. Check approvals — if the policy required min_approvals, verify count
     if token.min_approvals > 0 {
         // Approvals are counted now, at the time of use: one from an identity since revoked no longer counts.
@@ -2224,6 +2444,9 @@ async fn handle_execute(
         for approver in &approvers {
             if approval_count >= token.min_approvals {
                 break;
+            }
+            if !listed.contains(approver) {
+                continue;
             }
             match check_revocation_with_quorum(&app, approver).await {
                 QuorumOutcome::Revoked(_) => {}
@@ -2326,6 +2549,133 @@ async fn handle_execute(
             run_id,
         }),
     )
+}
+
+/// What the approval at the start of a token's chain was decided on, as the gate signed it.
+async fn signed_basis_of(app: &AppState, token: &TokenRecord) -> Result<(TokenRecord, Value), (StatusCode, &'static str)> {
+    let unverifiable = (StatusCode::SERVICE_UNAVAILABLE, "approval_policy_unverifiable");
+    let mut root = token.clone();
+    let mut remaining = app.max_delegation_depth.max(8);
+    while let Some(parent) = root.parent_token_id.clone() {
+        if remaining == 0 {
+            return Err(unverifiable);
+        }
+        remaining -= 1;
+        root = app.storage.get_token(&parent).await.ok().flatten().ok_or(unverifiable)?;
+    }
+    let record = app.storage.get_decision_issued_at(&root.decision_hash, root.created_unix_ms).await.ok().flatten()
+        .ok_or(unverifiable)?;
+    let inputs: Value = serde_json::from_str(&record.replay_inputs).map_err(|_| unverifiable)?;
+    let basis = inputs["basis"].clone();
+    let from_gate = decision_basis_message(&root.decision_hash, &basis)
+        .zip(inputs["basis_signature"].as_str())
+        .is_some_and(|(message, signature)| app.keys.verify_signature(&message, signature));
+    if !from_gate {
+        return Err(unverifiable);
+    }
+    Ok((root, basis))
+}
+
+/// The identities a signed basis names as approvers.
+fn listed_approvers(basis: &Value) -> Vec<String> {
+    basis["policy"]["approvers"].as_array()
+        .map(|list| list.iter().filter_map(|a| a.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Refuses a token whose approval was given under a policy that no longer says the same: rules, required approvals,
+/// approvers, justification length and amount field. A delegated token is judged by the approval at the start of its
+/// chain. Whatever cannot be read or checked is not "unchanged". Answers who may approve it.
+async fn approval_policy_still_holds(app: &AppState, token: &TokenRecord) -> Result<Vec<String>, (StatusCode, &'static str)> {
+    let unverifiable = (StatusCode::SERVICE_UNAVAILABLE, "approval_policy_unverifiable");
+    let (root, basis) = signed_basis_of(app, token).await?;
+    let tenant = basis["tenant_id"].as_str();
+    let tenant_policy = match tenant {
+        Some(tenant) => app.storage.get_tenant_active_policy(tenant, &root.tool, &root.action).await,
+        None => Ok(None),
+    };
+    let applies_to = if matches!(tenant_policy, Ok(Some(_))) { tenant } else { None };
+    let current = match tenant_policy {
+        Ok(None) => app.storage.get_active_policy(&root.tool, &root.action).await,
+        other => other,
+    }
+    .map_err(|_| unverifiable)?;
+    let approved = &basis["policy"];
+    let holds = match current {
+        // approved without a policy (development setting only)
+        None => approved.is_null() && app.allow_unpolicied,
+        Some(now) => {
+            let message = policy_message(applies_to, &root.tool, &root.action, &now.script, now.min_approvals,
+                                         now.min_justification_length, &now.approvers, now.amount_param.as_deref());
+            now.signature.as_deref().is_some_and(|s| app.keys.verify_signature(&message, s))
+                && approved["script"].as_str() == Some(now.script.as_str())
+                && approved["min_approvals"].as_i64() == Some(now.min_approvals)
+                && approved["min_justification_length"].as_i64() == Some(now.min_justification_length)
+                && listed_approvers(&basis) == now.approvers
+                && approved["amount_param"].as_str() == now.amount_param.as_deref()
+        }
+    };
+    if holds {
+        Ok(listed_approvers(&basis))
+    } else {
+        Err((StatusCode::FORBIDDEN, "policy_changed_since_approval"))
+    }
+}
+
+/// How many different identities a list names.
+pub(crate) fn distinct(names: &[String]) -> i64 {
+    names.iter().filter(|n| !n.is_empty()).collect::<std::collections::HashSet<_>>().len() as i64
+}
+
+/// A plain non-negative decimal, written one way: no sign, no leading or trailing zeros.
+fn plain_decimal(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(part) || (text.contains('.') && part.is_empty()) {
+        return None;
+    }
+    let whole = whole.trim_start_matches('0');
+    let part = part.trim_end_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    Some(if part.is_empty() { whole.to_string() } else { format!("{}.{}", whole, part) })
+}
+
+/// Why the detail a policy names does not hold the declared amount, if it does not.
+pub(crate) fn amount_refusal(params: &Value, field: &str, declared: &str) -> Option<String> {
+    let found = match params.get(field) {
+        Some(Value::Number(n)) => plain_decimal(&n.to_string()),
+        Some(Value::String(s)) => plain_decimal(s),
+        _ => None,
+    };
+    match (found, plain_decimal(declared)) {
+        (None, _) => Some(format!("amount_missing: the details hold no plain amount in '{}'", field)),
+        (Some(a), Some(b)) if a == b || a == format!("{}.0", b) => None,
+        _ => Some(format!("amount_mismatch: '{}' differs from the declared amount", field)),
+    }
+}
+
+/// A delegated action keeps every detail it was given: fields may not be left out, and a list may only lose whole
+/// entries. (`json_subset` still decides whether the values are no wider.)
+fn keeps_every_detail(child: &Value, parent: &Value) -> bool {
+    match (child, parent) {
+        (Value::Object(c), Value::Object(p)) => c.len() == p.len()
+            && p.iter().all(|(k, pv)| c.get(k).is_some_and(|cv| keeps_every_detail(cv, pv))),
+        (Value::Array(c), Value::Array(p)) => {
+            let mut left: std::collections::HashMap<String, usize> = Default::default();
+            for entry in p {
+                *left.entry(entry.to_string()).or_insert(0) += 1;
+            }
+            c.iter().all(|entry| match left.get_mut(&entry.to_string()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            })
+        }
+        _ => child == parent,
+    }
 }
 
 // ── GET /verify/:run_id ─────────────────────────────────────────────────────
@@ -2508,10 +2858,26 @@ async fn handle_export_decisions(
     let redact = q.redact.unwrap_or(false);
     let after = q.after.unwrap_or(0);
     let limit = q.limit.unwrap_or(500).clamp(1, 2000);
-    match app.storage.list_decisions_chained(after, limit).await {
+    let page = match app.storage.list_decisions_chained(after, limit).await {
+        // The next page starts after the last time reached. Records made in that same millisecond and cut off by
+        // the limit would be skipped, so a full page is completed with every record of its last millisecond.
+        Ok(mut page) if page.len() as i64 >= limit => {
+            let last_ms = page.iter().map(|d| d.created_unix_ms).max().unwrap_or(after);
+            match app.storage.list_decisions_chained(last_ms - 1, 2000).await {
+                Ok(rest) => {
+                    let have: std::collections::HashSet<String> = page.iter().map(|d| d.run_id.clone()).collect();
+                    page.extend(rest.into_iter().filter(|d| d.created_unix_ms == last_ms && !have.contains(&d.run_id)));
+                    Ok(page)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        other => other,
+    };
+    match page {
         Ok(decisions) => {
+            let next_after = decisions.iter().map(|d| d.created_unix_ms).max();
             let decisions = order_by_chain(decisions);
-            let next_after = decisions.last().map(|d| d.created_unix_ms);
             let items: Vec<Value> = decisions
                 .into_iter()
                 .map(|d| {
@@ -2568,6 +2934,10 @@ struct StorePolicyRequest {
     min_approvals: Option<i64>,
     /// Minimum justification length in characters (default 0)
     min_justification_length: Option<i64>,
+    /// Who may approve (required when approvals are)
+    approvers: Option<Vec<String>>,
+    /// The detail that must hold the declared amount
+    amount_param: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2583,7 +2953,11 @@ async fn handle_store_policy(
 ) -> impl IntoResponse {
     let policy_id = format!("pol_{}", &sha256_hex(&format!("{}{}{}", req.tool, req.action, now_unix_ms()))[..16]);
     // Sign the policy script — prevents tampering with stored policies
-    let sig = app.keys.sign_decision(&policy_message(None, &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0)));
+    let approvers = req.approvers.clone().unwrap_or_default();
+    if req.min_approvals.unwrap_or(0) > distinct(&approvers) {
+        return (StatusCode::BAD_REQUEST, Json(StorePolicyResponse { policy_id: "error: list at least as many approvers as approvals are required".to_string(), active: false, signature: String::new() }));
+    }
+    let sig = app.keys.sign_decision(&policy_message(None, &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0), &approvers, req.amount_param.as_deref()));
     let rec = PolicyRecord {
         policy_id: policy_id.clone(),
         tool: req.tool,
@@ -2595,6 +2969,8 @@ async fn handle_store_policy(
         signature: Some(sig.clone()),
         min_approvals: req.min_approvals.unwrap_or(0),
         min_justification_length: req.min_justification_length.unwrap_or(0),
+        approvers,
+        amount_param: req.amount_param,
     };
     match app.storage.store_policy(rec).await {
         Ok(()) => (StatusCode::OK, Json(StorePolicyResponse { policy_id, active: true, signature: sig })),
@@ -2604,7 +2980,19 @@ async fn handle_store_policy(
 
 // ── GET /policies/:tool/:action ────────────────────────────────────────────
 
+/// Rules are for those who run the gate: the export or admin key.
 async fn handle_get_policy(
+    State(app): State<AppState>,
+    Path(path): Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(refused) = check_export_access(&app, &headers) {
+        return refused;
+    }
+    handle_get_policy_answer(State(app), Path(path)).await.into_response()
+}
+
+async fn handle_get_policy_answer(
     State(app): State<AppState>,
     Path((tool, action)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -2637,7 +3025,9 @@ async fn handle_revoke(
     match app.storage.store_revocation(rec.clone()).await {
         Ok(()) => {
             broadcast_revocation(&app, &rec);
-            (StatusCode::OK, Json(json!({"revoked": true, "peers": app.peers.len()})))
+            let basis = json!({"agent_id": rec.actor_id, "revoked_by": rec.revoked_by, "why": rec.reason});
+            let recorded = record_event(&app, "revoked".to_string(), "", "", basis).await.is_ok();
+            (StatusCode::OK, Json(json!({"revoked": true, "recorded": recorded, "peers": app.peers.len()})))
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
     }
@@ -2763,8 +3153,12 @@ async fn handle_gossip_revocation(
         revoked_unix_ms: msg.revoked_unix_ms,
         revoked_by: msg.revoked_by,
     };
+    let basis = json!({"agent_id": rec.actor_id, "revoked_by": rec.revoked_by, "why": rec.reason, "from_peer": true});
     match app.storage.store_revocation(rec).await {
-        Ok(()) => (StatusCode::OK, Json(json!({"stored": true}))),
+        Ok(()) => {
+            let recorded = record_event(&app, "revoked".to_string(), "", "", basis).await.is_ok();
+            (StatusCode::OK, Json(json!({"stored": true, "recorded": recorded})))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -3020,7 +3414,10 @@ async fn check_revocation_with_quorum(
                                                     votes.push(qcore::Vote::Revoked);
                                                     // the signature does not cover the record: keep it only if it is about this agent
                                                     if let Some(rec) = qc.record.filter(|r| r.actor_id == actor_id) {
-                                                        let _ = app.storage.store_revocation(rec.clone()).await;
+                                                        if app.storage.store_revocation(rec.clone()).await.is_ok() {
+                                                            let basis = json!({"agent_id": rec.actor_id, "revoked_by": rec.revoked_by, "why": rec.reason, "from_peer": true});
+                                                            let _ = record_event(app, "revoked".to_string(), "", "", basis).await;
+                                                        }
                                                         revoked_rec = Some(rec);
                                                         break;
                                                     }
@@ -3243,8 +3640,10 @@ async fn reconcile_with_peer(
                                 match app.storage.check_revocation(&rec.actor_id).await {
                                     Ok(Some(existing)) if existing.revoked_unix_ms >= rec.revoked_unix_ms => {}
                                     _ => {
+                                        let basis = json!({"agent_id": rec.actor_id, "revoked_by": rec.revoked_by, "why": rec.reason, "from_peer": true});
                                         if app.storage.store_revocation(rec).await.is_ok() {
                                             pulled_count += 1;
+                                            let _ = record_event(app, "revoked".to_string(), "", "", basis).await;
                                         }
                                     }
                                 }
@@ -3315,6 +3714,8 @@ struct StoreTenantPolicyRequest {
     policy_version: Option<String>,
     min_approvals: Option<i64>,
     min_justification_length: Option<i64>,
+    approvers: Option<Vec<String>>,
+    amount_param: Option<String>,
 }
 
 async fn handle_store_tenant_policy(
@@ -3323,7 +3724,11 @@ async fn handle_store_tenant_policy(
     Json(req): Json<StoreTenantPolicyRequest>,
 ) -> impl IntoResponse {
     let policy_id = format!("tpol_{}", &sha256_hex(&format!("{}{}{}{}", tenant_id, req.tool, req.action, now_unix_ms()))[..16]);
-    let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0)));
+    let approvers = req.approvers.clone().unwrap_or_default();
+    if req.min_approvals.unwrap_or(0) > distinct(&approvers) {
+        return (StatusCode::BAD_REQUEST, Json(StorePolicyResponse { policy_id: "error: list at least as many approvers as approvals are required".to_string(), active: false, signature: String::new() }));
+    }
+    let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &req.tool, &req.action, &req.script, req.min_approvals.unwrap_or(0), req.min_justification_length.unwrap_or(0), &approvers, req.amount_param.as_deref()));
     let rec = PolicyRecord {
         policy_id: policy_id.clone(),
         tool: req.tool,
@@ -3335,6 +3740,8 @@ async fn handle_store_tenant_policy(
         signature: Some(sig.clone()),
         min_approvals: req.min_approvals.unwrap_or(0),
         min_justification_length: req.min_justification_length.unwrap_or(0),
+        approvers,
+        amount_param: req.amount_param,
     };
     match app.storage.store_tenant_policy(&tenant_id, rec).await {
         Ok(()) => (StatusCode::OK, Json(StorePolicyResponse { policy_id, active: true, signature: sig })),
@@ -3441,6 +3848,7 @@ struct YamlPolicyEntry {
     action: String,
     script: String,
     policy_version: Option<String>,
+    amount_param: Option<String>,
 }
 
 async fn handle_load_policy_file(
@@ -3478,7 +3886,7 @@ async fn handle_load_policy_file(
     if let Some(policies) = parsed.policies {
         for entry in policies {
             let policy_id = format!("pol_{}", &sha256_hex(&format!("{}{}{}{}", entry.tool, entry.action, entry.script, now_unix_ms()))[..16]);
-            let sig = app.keys.sign_decision(&policy_message(None, &entry.tool, &entry.action, &entry.script, 0, 0));
+            let sig = app.keys.sign_decision(&policy_message(None, &entry.tool, &entry.action, &entry.script, 0, 0, &[], entry.amount_param.as_deref()));
             let rec = PolicyRecord {
                 policy_id: policy_id.clone(),
                 tool: entry.tool.clone(),
@@ -3490,6 +3898,8 @@ async fn handle_load_policy_file(
                 signature: Some(sig),
                 min_approvals: 0,
                 min_justification_length: 0,
+                approvers: Vec::new(),
+                amount_param: entry.amount_param.clone(),
             };
             match app.storage.store_policy(rec).await {
                 Ok(()) => loaded += 1,
@@ -3503,7 +3913,7 @@ async fn handle_load_policy_file(
         for (tenant_id, policies) in tenant_policies {
             for entry in policies {
                 let policy_id = format!("tpol_{}", &sha256_hex(&format!("{}{}{}{}{}", tenant_id, entry.tool, entry.action, entry.script, now_unix_ms()))[..16]);
-                let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &entry.tool, &entry.action, &entry.script, 0, 0));
+                let sig = app.keys.sign_decision(&policy_message(Some(&tenant_id), &entry.tool, &entry.action, &entry.script, 0, 0, &[], entry.amount_param.as_deref()));
                 let rec = PolicyRecord {
                     policy_id: policy_id.clone(),
                     tool: entry.tool.clone(),
@@ -3515,6 +3925,8 @@ async fn handle_load_policy_file(
                     signature: Some(sig),
                     min_approvals: 0,
                     min_justification_length: 0,
+                    approvers: Vec::new(),
+                    amount_param: entry.amount_param.clone(),
                 };
                 match app.storage.store_tenant_policy(&tenant_id, rec).await {
                     Ok(()) => loaded += 1,
@@ -3548,12 +3960,28 @@ struct ApproveResponse {
     approval_count: i64,
 }
 
+/// POST /approve/:token_id. Approvals and refused approvals go into the log.
 async fn handle_approve(
     State(app): State<AppState>,
     Path(token_id): Path<String>,
     headers: HeaderMap,
     Json(req): Json<ApproveRequest>,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<Value>) {
+    let (token, claimed) = (token_id.clone(), req.approver_id.clone());
+    let (status, body) = decide_approve(State(app.clone()), Path(token_id), headers, Json(req)).await;
+    if status != StatusCode::OK {
+        let reason = format!("approval_refused: {}", body.0["error"].as_str().unwrap_or(""));
+        record_refusal_event(&app, reason, "", "", json!({"agent_id": claimed, "token_id": token})).await;
+    }
+    (status, body)
+}
+
+async fn decide_approve(
+    State(app): State<AppState>,
+    Path(token_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ApproveRequest>,
+) -> (StatusCode, Json<Value>) {
     // JWT verification — if configured, verify the approver's identity
     let verified_approver = if app.jwt_config.is_some() {
         match extract_agent_id(&headers, &app.jwt_config, &req.approver_id).await {
@@ -3627,6 +4055,22 @@ async fn handle_approve(
         };
     }
 
+    // Where approvals are required, only those the policy named when the request was approved may give them.
+    if token.min_approvals > 0 {
+        match signed_basis_of(&app, &token).await {
+            Ok((_, basis)) if listed_approvers(&basis).contains(&approver_id) => {}
+            Ok(_) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": "approver_not_listed", "token_id": token_id})),
+                );
+            }
+            Err((status, reason)) => {
+                return (status, Json(json!({"error": reason, "token_id": token_id})));
+            }
+        }
+    }
+
     // A revoked identity approves nothing.
     match check_revocation_with_quorum(&app, &approver_id).await {
         QuorumOutcome::Revoked(_) => {
@@ -3656,6 +4100,13 @@ async fn handle_approve(
         approved_unix_ms: now_unix_ms(),
         signature: approval_sig,
     };
+
+    // recorded first: an approval that is not in the log does not count
+    let basis = json!({"agent_id": approver_id, "token_id": token_id});
+    if record_event(&app, "approval_recorded".to_string(), &token.tool, &token.action, basis).await.is_err()
+        && app.partition_fail_closed {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "approval_not_recorded"})));
+    }
 
     match app.storage.store_approval(rec).await {
         Ok(()) => {
@@ -3728,21 +4179,65 @@ async fn handle_tool_health_report(
     let cb_threshold: u32 = std::env::var("DGV_CIRCUIT_BREAKER_THRESHOLD")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(5);
 
-    let mut health_map = app.tool_health.lock().unwrap();
-    let health = health_map.entry(req.tool.clone()).or_insert_with(ToolHealth::new);
-    if req.success {
-        health.record_success();
-    } else {
-        health.record_failure(cb_threshold);
-    }
+    // count on top of what is stored
+    let _ = refresh_circuit(&app, &req.tool).await;
+    let (circuit_open, failures) = {
+        let mut health_map = app.tool_health.lock().unwrap();
+        let health = health_map.entry(req.tool.clone()).or_insert_with(ToolHealth::new);
+        if req.success {
+            health.record_success();
+        } else {
+            health.record_failure(cb_threshold);
+        }
+        (health.circuit_open, health.consecutive_failures)
+    };
+    save_circuit(&app, &req.tool).await;
     (
         StatusCode::OK,
         Json(json!({
             "tool": req.tool,
-            "circuit_open": health.circuit_open,
-            "consecutive_failures": health.consecutive_failures,
+            "circuit_open": circuit_open,
+            "consecutive_failures": failures,
         })),
     )
+}
+
+/// Whether a tool is closed right now. It reopens for a trial when the cooldown has passed.
+fn tool_is_closed(app: &AppState, tool: &str) -> bool {
+    if std::env::var("DGV_CIRCUIT_BREAKER_DISABLED").is_ok_and(|v| v == "1" || v == "true") {
+        return false;
+    }
+    let cooldown_ms: i64 = std::env::var("DGV_CIRCUIT_BREAKER_COOLDOWN_MS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(30_000);
+    app.tool_health.lock().unwrap().get(tool).is_some_and(|h| h.circuit_open && !h.should_half_open(cooldown_ms))
+}
+
+/// Take the stored state of a tool's circuit breaker: another gate on the same database may have changed it.
+async fn refresh_circuit(app: &AppState, tool: &str) -> Result<(), StorageError> {
+    let stored = app.storage.list_tool_circuits().await?.into_iter().find(|c| c.tool == tool);
+    if let Some(c) = stored {
+        app.tool_health.lock().unwrap().insert(c.tool, ToolHealth {
+            consecutive_failures: u32::try_from(c.consecutive_failures).unwrap_or(u32::MAX),
+            opened_at_ms: c.opened_at_ms,
+            circuit_open: c.circuit_open,
+        });
+    }
+    Ok(())
+}
+
+/// Keep a tool's circuit breaker, so that a restart does not forget it.
+async fn save_circuit(app: &AppState, tool: &str) {
+    let state = app.tool_health.lock().unwrap().get(tool).cloned();
+    let Some(health) = state else { return };
+    let record = dgv_storage::ToolCircuitRecord {
+        tool: tool.to_string(),
+        consecutive_failures: i64::from(health.consecutive_failures),
+        opened_at_ms: health.opened_at_ms,
+        circuit_open: health.circuit_open,
+    };
+    if let Err(e) = app.storage.save_tool_circuit(record).await {
+        log_event("error", "circuit_not_saved", json!({"tool": tool, "error": e.to_string()}));
+    }
 }
 
 /// GET /tool-health — circuit breaker state for all tracked tools
@@ -3766,10 +4261,10 @@ async fn handle_tool_health_reset(
     State(app): State<AppState>,
     Path(tool): Path<String>,
 ) -> impl IntoResponse {
-    let mut health_map = app.tool_health.lock().unwrap();
-    if let Some(h) = health_map.get_mut(&tool) {
+    if let Some(h) = app.tool_health.lock().unwrap().get_mut(&tool) {
         h.record_success();
     }
+    save_circuit(&app, &tool).await;
     (StatusCode::OK, Json(json!({"tool": tool, "circuit_open": false})))
 }
 
@@ -4004,7 +4499,7 @@ async fn handle_delegate(
 
     // 5. Child params must be a subset of the parent's — never wider
     let child_params = req.params.clone().unwrap_or_else(|| parent_params.clone());
-    if !json_subset(&child_params, &parent_params) {
+    if !json_subset(&child_params, &parent_params) || !keeps_every_detail(&child_params, &parent_params) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "params_not_narrower"})),
@@ -4258,7 +4753,19 @@ async fn handle_delegation_chain(
 
 // ── GET /policies/:tool/:action/versions — policy version history ────────────
 
+/// Rules are for those who run the gate: the export or admin key.
 async fn handle_policy_versions(
+    State(app): State<AppState>,
+    Path(path): Path<(String, String)>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    if let Err(refused) = check_export_access(&app, &headers) {
+        return refused;
+    }
+    handle_policy_versions_answer(State(app), Path(path)).await.into_response()
+}
+
+async fn handle_policy_versions_answer(
     State(app): State<AppState>,
     Path((tool, action)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -5206,8 +5713,18 @@ async fn main() {
     // Semantic verifier webhook — optional external service for justification analysis.
     // The gate performs no LLM analysis itself; this delegates to a pluggable verifier.
     let semantic_verifier_url = std::env::var("DGV_SEMANTIC_VERIFIER_URL").ok();
-    let semantic_fail_closed = std::env::var("DGV_SEMANTIC_FAIL_CLOSED")
-        .map(|v| v == "1" || v == "true").unwrap_or(false);
+    let semantic_fail_closed = match std::env::var("DGV_SEMANTIC_FAIL_CLOSED")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "1" | "true" => true,
+        "0" | "false" => false,
+        other => {
+            eprintln!("FATAL: DGV_SEMANTIC_FAIL_CLOSED must be 1, true, 0 or false, got '{}'", other);
+            std::process::exit(2);
+        }
+    };
     if semantic_verifier_url.is_some() {
         log_event("info", "semantic_verifier_enabled", json!({"fail_closed": semantic_fail_closed}));
     }
@@ -5351,6 +5868,32 @@ async fn main() {
         quorum_timeout_ms,
     };
 
+    {
+        let bg_app = app_state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                report_refusals_left_out(&bg_app).await;
+            }
+        });
+    }
+
+    // tools that were closed stay closed
+    match app_state.storage.list_tool_circuits().await {
+        Ok(circuits) => {
+            let mut health_map = app_state.tool_health.lock().unwrap();
+            for c in circuits {
+                health_map.insert(c.tool, ToolHealth {
+                    consecutive_failures: u32::try_from(c.consecutive_failures).unwrap_or(u32::MAX),
+                    opened_at_ms: c.opened_at_ms,
+                    circuit_open: c.circuit_open,
+                });
+            }
+        }
+        Err(e) => log_event("error", "circuits_not_loaded", json!({"error": e.to_string()})),
+    }
+
     if anti_entropy_secs > 0 && !app_state.peers.is_empty() {
         let bg_app = app_state.clone();
         tokio::spawn(async move {
@@ -5434,7 +5977,7 @@ async fn main() {
 
     // CORS — permissive in dev, restrictive in production via DGV_CORS_ORIGINS
     let cors_origins = std::env::var("DGV_CORS_ORIGINS")
-        .unwrap_or_else(|_| "*".to_string());
+        .unwrap_or_default();
     let cors = if cors_origins == "*" {
         CorsLayer::permissive()
     } else {

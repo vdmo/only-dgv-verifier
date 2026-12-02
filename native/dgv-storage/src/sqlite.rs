@@ -17,6 +17,8 @@ use crate::{
 
 pub struct SqliteStorage {
     pool: SqlitePool,
+    /// Decisions are written one at a time: each links to the one before it.
+    chain: tokio::sync::Mutex<()>,
 }
 
 impl SqliteStorage {
@@ -26,7 +28,7 @@ impl SqliteStorage {
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
         let pool = SqlitePool::connect_with(opts).await?;
         Self::migrate(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self { pool, chain: tokio::sync::Mutex::new(()) })
     }
 
     /// In-memory database for tests.
@@ -172,6 +174,12 @@ impl SqliteStorage {
                 expires_unix_ms INTEGER NOT NULL,
                 resolved INTEGER NOT NULL DEFAULT 0
             )"#,
+            r#"CREATE TABLE IF NOT EXISTS tool_circuits (
+                tool TEXT PRIMARY KEY,
+                consecutive_failures INTEGER NOT NULL,
+                opened_at_ms INTEGER,
+                circuit_open INTEGER NOT NULL
+            )"#,
             r#"CREATE TABLE IF NOT EXISTS verification_events (
                 id TEXT PRIMARY KEY,
                 run_id TEXT,
@@ -193,6 +201,10 @@ impl SqliteStorage {
             "ALTER TABLE tokens ADD COLUMN parent_token_id TEXT",
             "ALTER TABLE tokens ADD COLUMN delegation_depth INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE decisions ADD COLUMN parent_decision_hash TEXT",
+            "ALTER TABLE policies ADD COLUMN approvers TEXT",
+            "ALTER TABLE policies ADD COLUMN amount_param TEXT",
+            "ALTER TABLE tenant_policies ADD COLUMN approvers TEXT",
+            "ALTER TABLE tenant_policies ADD COLUMN amount_param TEXT",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
@@ -208,10 +220,11 @@ impl SqliteStorage {
 impl Storage for SqliteStorage {
     async fn store_decision(&self, d: DecisionRecord) -> Result<(), StorageError> {
         // Chained under one transaction: read the current tail, insert this
-        // decision pointing at it, advance the tail — all serialized by
-        // SQLite's writer lock, so two concurrent decisions can't both link
-        // to the same parent and fork the chain.
-        let mut tx = self.pool.begin().await?;
+        // decision pointing at it, advance the tail. The transaction takes
+        // SQLite's writer lock before it reads: one that reads first and
+        // writes later is rejected when another write lands in between.
+        let _turn = self.chain.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let parent_decision_hash: Option<String> =
             sqlx::query("SELECT latest_decision_hash FROM decision_chain_tail WHERE id = 1")
                 .fetch_one(&mut *tx)
@@ -302,6 +315,57 @@ impl Storage for SqliteStorage {
             })),
             None => Ok(None),
         }
+    }
+
+    async fn get_decision_issued_at(&self, decision_hash: &str, created_unix_ms: i64) -> Result<Option<DecisionRecord>, StorageError> {
+        let row = sqlx::query("SELECT * FROM decisions WHERE decision_hash = ? AND created_unix_ms = ? LIMIT 1")
+            .bind(decision_hash)
+            .bind(created_unix_ms)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            Some(r) => Ok(Some(DecisionRecord {
+                run_id: r.get("run_id"),
+                request_id: r.get("request_id"),
+                decision_hash: r.get("decision_hash"),
+                gate_state: r.get("gate_state"),
+                reason_codes: r.get("reason_codes"),
+                replay_inputs: r.get("replay_inputs"),
+                signature: r.get("signature"),
+                created_unix_ms: r.get("created_unix_ms"),
+                parent_decision_hash: r.get("parent_decision_hash"),
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn save_tool_circuit(&self, c: crate::ToolCircuitRecord) -> Result<(), StorageError> {
+        sqlx::query(
+            r#"INSERT INTO tool_circuits (tool, consecutive_failures, opened_at_ms, circuit_open)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (tool) DO UPDATE SET consecutive_failures = excluded.consecutive_failures,
+                 opened_at_ms = excluded.opened_at_ms, circuit_open = excluded.circuit_open"#,
+        )
+        .bind(&c.tool)
+        .bind(c.consecutive_failures)
+        .bind(c.opened_at_ms)
+        .bind(c.circuit_open)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_tool_circuits(&self) -> Result<Vec<crate::ToolCircuitRecord>, StorageError> {
+        let rows = sqlx::query("SELECT * FROM tool_circuits").fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::ToolCircuitRecord {
+                tool: r.get("tool"),
+                consecutive_failures: r.get("consecutive_failures"),
+                opened_at_ms: r.get("opened_at_ms"),
+                circuit_open: r.get::<i64, _>("circuit_open") != 0,
+            })
+            .collect())
     }
 
     async fn list_decisions_chained(&self, after_unix_ms: i64, limit: i64) -> Result<Vec<DecisionRecord>, StorageError> {
@@ -442,8 +506,8 @@ impl Storage for SqliteStorage {
         // Insert new active policy
         sqlx::query(
             r#"INSERT INTO policies
-               (policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length)
-               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)"#,
+               (policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length, approvers, amount_param)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)"#,
         )
         .bind(&p.policy_id)
         .bind(&p.tool)
@@ -454,6 +518,8 @@ impl Storage for SqliteStorage {
         .bind(&p.signature)
         .bind(p.min_approvals)
         .bind(p.min_justification_length)
+        .bind(serde_json::to_string(&p.approvers).unwrap_or_default())
+        .bind(&p.amount_param)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -477,6 +543,10 @@ impl Storage for SqliteStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })),
             None => Ok(None),
         }
@@ -509,6 +579,10 @@ impl Storage for SqliteStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })
             .collect())
     }
@@ -553,6 +627,10 @@ impl Storage for SqliteStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })
             .collect())
     }
@@ -606,49 +684,16 @@ impl Storage for SqliteStorage {
         let now = chrono::Utc::now().timestamp_millis();
         let window_start = now - (now % window_ms);
 
-        // Try to update existing record
+        // Counted in one statement: requests arriving together cannot each start the count again.
+        if max_count < 1 {
+            return Ok(false);
+        }
         let result = sqlx::query(
-            r#"UPDATE rate_limits SET count = count + 1
-               WHERE key = ? AND window_start_ms = ? AND count < max_count"#,
-        )
-        .bind(key)
-        .bind(window_start)
-        .execute(&self.pool)
-        .await?;
-
-        if result.rows_affected() > 0 {
-            return Ok(true);
-        }
-
-        // Check if we're blocked (record exists but count >= max)
-        let existing = sqlx::query("SELECT count, max_count FROM rate_limits WHERE key = ? AND window_start_ms = ?")
-            .bind(key)
-            .bind(window_start)
-            .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(row) = existing {
-            let count: i64 = row.get("count");
-            let max: i64 = row.get("max_count");
-            if count >= max {
-                return Ok(false); // rate limited
-            }
-            // Try again to increment (race condition handling)
-            let result = sqlx::query(
-                r#"UPDATE rate_limits SET count = count + 1
-                   WHERE key = ? AND window_start_ms = ? AND count < max_count"#,
-            )
-            .bind(key)
-            .bind(window_start)
-            .execute(&self.pool)
-            .await?;
-            return Ok(result.rows_affected() > 0);
-        }
-
-        // Insert new record for this window
-        sqlx::query(
-            r#"INSERT OR REPLACE INTO rate_limits (key, window_start_ms, count, max_count, window_ms)
-               VALUES (?, ?, 1, ?, ?)"#,
+            r#"INSERT INTO rate_limits (key, window_start_ms, count, max_count, window_ms)
+               VALUES (?, ?, 1, ?, ?)
+               ON CONFLICT (key, window_start_ms) DO UPDATE
+               SET count = rate_limits.count + 1, max_count = excluded.max_count
+               WHERE rate_limits.count < excluded.max_count"#,
         )
         .bind(key)
         .bind(window_start)
@@ -657,7 +702,7 @@ impl Storage for SqliteStorage {
         .execute(&self.pool)
         .await?;
 
-        Ok(true)
+        Ok(result.rows_affected() > 0)
     }
 
     async fn store_tenant_policy(&self, tenant_id: &str, p: PolicyRecord) -> Result<(), StorageError> {
@@ -670,8 +715,8 @@ impl Storage for SqliteStorage {
             .await?;
         sqlx::query(
             r#"INSERT INTO tenant_policies
-               (tenant_id, policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)"#,
+               (tenant_id, policy_id, tool, action, script, policy_version, created_unix_ms, active, signature, min_approvals, min_justification_length, approvers, amount_param)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)"#,
         )
         .bind(tenant_id)
         .bind(&p.policy_id)
@@ -683,6 +728,8 @@ impl Storage for SqliteStorage {
         .bind(&p.signature)
         .bind(p.min_approvals)
         .bind(p.min_justification_length)
+        .bind(serde_json::to_string(&p.approvers).unwrap_or_default())
+        .bind(&p.amount_param)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -707,6 +754,10 @@ impl Storage for SqliteStorage {
                 signature: r.get("signature"),
                 min_approvals: r.get("min_approvals"),
                 min_justification_length: r.get("min_justification_length"),
+                // unreadable counts as nobody listed, which approves nothing
+                approvers: r.get::<Option<String>, _>("approvers")
+                    .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+                amount_param: r.get("amount_param"),
             })),
             None => Ok(None),
         }

@@ -123,6 +123,8 @@ class PolicyRecord:
     signature: Optional[str] = None
     min_approvals: int = 0
     min_justification_length: int = 0
+    approvers: List[str] = field(default_factory=list)
+    amount_param: Optional[str] = None
 
 
 @dataclass
@@ -306,7 +308,8 @@ class GateClient:
     # ── Admin endpoints ───────────────────────────────────────────────────────
 
     def store_policy(self, tool: str, action: str, script: str, policy_version: str = "v1",
-                     min_approvals: int = 0, min_justification_length: int = 0) -> str:
+                     min_approvals: int = 0, min_justification_length: int = 0,
+                     approvers: Optional[List[str]] = None, amount_param: Optional[str] = None) -> str:
         """Store a policy. Requires admin key."""
         body = {
             "tool": tool,
@@ -314,6 +317,10 @@ class GateClient:
             "script": script,
             "policy_version": policy_version,
         }
+        if approvers:
+            body["approvers"] = approvers
+        if amount_param:
+            body["amount_param"] = amount_param
         if min_approvals > 0:
             body["min_approvals"] = min_approvals
         if min_justification_length > 0:

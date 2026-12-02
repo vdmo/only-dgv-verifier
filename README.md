@@ -9,6 +9,8 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
+> **Security fixes, 2 December 2026.** If you run a gate built from `21c1a19` or earlier, upgrade now. Back up the database first, then **save every policy that needs approvals again, with its `approvers`**. See [CHANGELOG.md](CHANGELOG.md).
+
 > **Security fixes, 1 December 2026.** If you run a gate built from `0ca1899` or earlier, upgrade now. Some settings and client code need to change, and from `c948d20` or earlier you must also **save your policies again**. See [CHANGELOG.md](CHANGELOG.md).
 
 ## How it works
@@ -30,11 +32,14 @@ every decision is signed ──▶ export ──▶ replay offline
 - **Signed decisions** that can be verified, exported and re-run with `dgv-gate replay`.
 - **Single-use tokens** bound to the tool, action and parameters.
 - **Delegation:** a token can be handed on with equal or narrower authority. Handing it on uses it up.
-- **Approvals** by other signed-in identities before an action runs. The requester cannot approve its own request.
-  The gate has no list of approvers and cannot tell a person from an agent.
+- **Approvals** before an action runs, only by the identities the policy lists (`approvers`). The requester cannot
+  approve its own request. The gate cannot tell a person from an agent: list the identities you trust.
+- **Amount field:** a policy may name the detail that holds the amount (`amount_param`); the gate then checks it
+  matches the declared amount.
 - **Revocation** of an actor, including across several gates.
 - **Logins** with JWT (shared secret, RSA key, JWKS or OpenID Connect discovery).
-- **Rate limits and circuit breakers** to stop runaway agents.
+- **Rate limits and circuit breakers** to stop runaway agents. A closed tool stays closed after a restart and holds
+  back approvals given earlier.
 - **Storage** in SQLite or Postgres.
 
 ## Quick start
@@ -100,6 +105,10 @@ The gate decides and records; **your code must refuse to act without a successfu
 | `DGV_SIGNING_KEY` | File holding the gate's signing key; back it up | `dgv_signing_key.hex` |
 | `DGV_ADMIN_KEY` | Required for admin routes (`X-Admin-Key` header) | unset: admin routes closed |
 | `DGV_OIDC_ISSUER` or `DGV_JWT_*` | How agents sign in | unset: agent routes closed |
+| `DGV_CORS_ORIGINS` | Web origins allowed to call the gate (`*` allows all) | unset: none |
+| `DGV_SEMANTIC_VERIFIER_URL` | Outside checker for justifications | unset: off |
+| `DGV_SEMANTIC_FAIL_CLOSED` | `0` lets requests through when the checker cannot be reached; `1`/`true` or unset refuses; any other value stops the start | refuse |
+| `DGV_JWT_LEEWAY_SECONDS` | Clock difference tolerated on logins | `5` |
 
 See `.env.example` for the rest, `openapi.yaml` for the HTTP API and `DEPLOYMENT.md` for Postgres and TLS.
 
@@ -140,6 +149,23 @@ live decisions. Exit status 0 means every case holds, 1 that one does not, 2 tha
   passes, the run fails until the mark is removed.
 - Not checked: logins, rate limits, circuit breakers, quorum deferrals, outside verifiers, tenant policies and
   approvals.
+
+**Approvals.** A policy that needs approvals lists who may give them:
+
+```json
+{"tool": "payments", "action": "pay", "script": "...", "min_approvals": 2,
+ "approvers": ["alice", "bob", "carol"], "amount_param": "amount"}
+```
+
+- Saving needs at least as many distinct approvers as `min_approvals` (otherwise `400`). An approval from anyone
+  else is refused (`403 approver_not_listed`). A policy saved without approvers that needs approvals approves
+  nothing (`approvers_not_listed`).
+- Changing a policy's rules, required approvals, approvers or justification length cancels approvals not yet used
+  (`policy_changed_since_approval`), delegated tokens included. Saving the same rules again does not.
+- With `amount_param`, the detail it names must be present and equal the declared amount (`amount_missing`,
+  `amount_mismatch`). Without it, only the declared amount is checked.
+- A delegated action must keep every detail of the original. A list may only lose whole entries.
+- `/policies/load-file` cannot set approvals or approvers; use `POST /policies`.
 
 **Limits and escalation.** A script that passes is still refused when it ran one of these:
 
@@ -182,7 +208,15 @@ dgv-gate replay export.json --gate-key HEX [--strict]
 
 - No independent security or cryptography review.
 - The gate cannot stop code that acts without asking it. Put it where the action can only happen through it.
-- Circuit-breaker state is held in each gate's memory and is not shared between gates.
+- A closed tool and its failure count are saved, and gates sharing a database see them.
+- Approvals, uses and revocations are in the log as `EVENT` records. Past 600 early refusals a minute
+  (`DGV_EARLY_DENIAL_LOG_MAX_PER_MIN`) the rest are not recorded one by one; the log says how many were left out.
+- The offline check does not detect a changed agent name or removal of the newest record.
+- An agent that uses a tool can close it with false failure reports.
+- Someone with write access to the database can switch back an older signed policy.
+- Reconciliation trusts unsigned records from the peers you name.
+- The list of revoked agents is readable by anyone, so peers can sync.
+- Very long decimals are rounded.
 - A decision record shows what the gate was told and decided, not that what it was told was true.
 - Tests do not cover every setting or deployment; see `TESTING.md`.
 

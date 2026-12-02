@@ -46,7 +46,9 @@ Identity modes (pick one):
 | Pinned RS256 key | `DGV_JWT_PUBLIC_KEY` | Single issuer, manual rotation |
 | HS256 secret | `DGV_JWT_SECRET` | **Dev only.** A shared secret is not agent identity. |
 
-Set `DGV_JWT_ISSUER` and `DGV_JWT_AUDIENCE` alongside any mode. When any JWT
+Set `DGV_JWT_ISSUER` and `DGV_JWT_AUDIENCE` alongside any mode. Logins tolerate 5 seconds of clock difference
+(`DGV_JWT_LEEWAY_SECONDS`): keep server clocks in step. If a web page calls the gate, set `DGV_CORS_ORIGINS`;
+by default no cross-origin access is allowed. When any JWT
 variable is set, `/govern` and `/execute` require `Authorization: Bearer`
 whose `sub` is the acting `agent_id`.
 
@@ -130,7 +132,8 @@ multi-node:
 | Rotate agent keys | `DELETE /admin/agents/keys/:id` then re-register; revocation propagates via shared store + gossip |
 | Backup | `pg_dump` the `dgv_gate` DB **plus** the signing key file — receipts are worthless without both |
 | Observe | `GET /metrics` (Prometheus), `GET /revocations/digest` (divergence check across nodes), `DGV_LOG_FORMAT=json` logs |
-| Upgrade | `git pull && docker compose -f docker-compose.gate.yml up -d --build` — migrations run at boot |
+| Upgrade | Back up the database, then `git pull && docker compose -f docker-compose.gate.yml up -d --build`. Migrations run at boot and add the `tool_circuits` table and two policy columns. Then save every policy that needs approvals again with `approvers` |
+| Reopen a closed tool | It stays closed across restarts until the cooldown passes or an administrator resets it |
 
 ## Failure modes worth knowing
 
@@ -141,8 +144,11 @@ multi-node:
   explicitly configured issuer that cannot be discovered exits rather than
   run with identity verification silently off. Set `DGV_JWT_JWKS_URL` as a
   fallback if your IdP's discovery doc is flaky.
-- **No `DGV_ADMIN_KEY`**: admin surface runs unauthenticated. The compose
-  file refuses to start without it; do not bypass that guard.
+- **No `DGV_ADMIN_KEY`**: admin routes are refused (403). The compose file also refuses to start without it.
+- **Outside checker unreachable**: requests are refused. Set `DGV_SEMANTIC_FAIL_CLOSED=0` only if you accept
+  that they pass.
+- **Rate limit or tool state cannot be read**: requests are refused.
+- **Log cannot be written**: uses and approvals do not count and nothing is approved. A revocation still applies.
 - **Receipt signature fails after redeploy**: the signing key did not
   persist — the `gate_data` volume was recreated. Restore from backup.
 

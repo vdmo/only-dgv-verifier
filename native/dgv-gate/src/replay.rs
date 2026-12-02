@@ -16,7 +16,8 @@
 //! Exit status: 0 everything that could be checked holds, 1 something does not, 2 unusable input or usage.
 
 use super::{
-    compute_decision_hash, decision_basis_message, default_governance_script, judge_script, sha256_hex, GATE_VERSION,
+    amount_refusal, compute_decision_hash, decision_basis_message, default_governance_script, distinct, judge_script,
+    sha256_hex, GATE_VERSION,
 };
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::{json, Value};
@@ -66,6 +67,19 @@ pub(crate) fn reevaluate(basis: &Value, inputs: &Value) -> Result<(String, Vec<S
         let given = basis["justification_bytes"].as_u64().ok_or("the basis lacks 'justification_bytes'")?;
         if needed > 0 && given < needed as u64 {
             return deny(format!("justification_too_short: required {} chars, got {}", needed, given));
+        }
+        let approvals = policy["min_approvals"].as_i64().unwrap_or(0);
+        // records made before approvers were listed carry no list at all
+        if let Some(list) = policy["approvers"].as_array() {
+            let names: Vec<String> = list.iter().filter_map(|a| a.as_str().map(str::to_string)).collect();
+            if approvals > 0 && distinct(&names) < approvals {
+                return deny("approvers_not_listed".to_string());
+            }
+        }
+        if let Some(field) = policy["amount_param"].as_str() {
+            if let Some(reason) = amount_refusal(&inputs["params"], field, &text(basis, "risk_level")?) {
+                return deny(reason);
+            }
         }
     }
     if let Some(reasons) = basis["semantic_denial"].as_array() {

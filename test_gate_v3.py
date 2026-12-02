@@ -186,6 +186,7 @@ def main():
                 "action": "production",
                 "script": 'harmony(1e-12)\nbind_authority("test", "agent", "deploy_code")\nresidual()',
                 "min_approvals": 2,
+                "approvers": ["alice", "bob"],
             }, admin_key=ADMIN_KEY)
             assert code == 200
 
@@ -263,7 +264,7 @@ def main():
             assert len(resp["signature"]) == 128  # hex-encoded Ed25519 sig
 
             # Get the policy — should include signature
-            code, resp = get("/policies/signed_tool/signed_action")
+            code, resp = get("/policies/signed_tool/signed_action", admin_key=ADMIN_KEY)
             assert code == 200
             assert resp["signature"] is not None
         test("policy signing", t_policy_signed)

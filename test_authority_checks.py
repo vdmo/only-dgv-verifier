@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory() as work:
                 break
             except OSError:
                 time.sleep(0.25)
-        call("/policies", {**policy, "action": "pay", "min_approvals": 1}, admin=True)
+        call("/policies", {**policy, "action": "pay", "min_approvals": 1, "approvers": ["boss"]}, admin=True)
 
         # who may run a token
         token = token_of(propose("owner")[1])["token_id"]
