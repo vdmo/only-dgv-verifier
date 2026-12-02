@@ -208,15 +208,9 @@ dgv-gate replay export.json --gate-key HEX [--strict]
 
 - No independent security or cryptography review.
 - The gate cannot stop code that acts without asking it. Put it where the action can only happen through it.
-- A closed tool and its failure count are saved, and gates sharing a database see them.
+- The gate cannot tell a person from an agent: it trusts the identities a policy lists as approvers.
 - Approvals, uses and revocations are in the log as `EVENT` records. Past 600 early refusals a minute
   (`DGV_EARLY_DENIAL_LOG_MAX_PER_MIN`) the rest are not recorded one by one; the log says how many were left out.
-- The offline check does not detect a changed agent name or removal of the newest record.
-- An agent that uses a tool can close it with false failure reports.
-- Someone with write access to the database can switch back an older signed policy.
-- Reconciliation trusts unsigned records from the peers you name.
-- The list of revoked agents is readable by anyone, so peers can sync.
-- Very long decimals are rounded.
 - A decision record shows what the gate was told and decided, not that what it was told was true.
 - Tests do not cover every setting or deployment; see `TESTING.md`.
 
