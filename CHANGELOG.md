@@ -1,5 +1,16 @@
 # Changes
 
+## 2 December 2026: signed log head, dependency updates, weekly dependency audit
+
+| What was missing | Now |
+|---|---|
+| Removing the newest records from the log could not be detected: the chain stays valid. | `GET /decisions/head` returns the log's count and newest hash, signed by the gate. Save it off the gate's machine; `scripts/verify_decision_chain.py --head` and `dgv-gate replay --head` then show that nothing up to that moment was removed. |
+
+| Locked dependencies had advisories: `h2` (HTTP/2 empty DATA frames), `tokio`, `ctutils`, `chacha20`. | Updated to patched versions (`Cargo.lock` only). |
+| Nothing checked dependencies against known advisories. | A weekly `cargo audit` runs on GitHub (`security-audit.yml`). `native/.cargo/audit.toml` lists the advisories reviewed and judged not to affect the gate, each with the reason. One is open on purpose: `libsqlite3-sys` (SQLite returns stale memory when a crafted database and write-ahead-log pair is opened, local attack), which needs `sqlx` upgraded. |
+
+If you implement the `Storage` trait yourself, add `log_head`. No database change.
+
 ## 2 December 2026: parallel requests, approvals, policy changes, logging. Upgrade now
 
 **Affected:** gates built from commit `21c1a19` or earlier.

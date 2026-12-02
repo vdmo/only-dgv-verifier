@@ -1,6 +1,6 @@
 //! Re-run recorded decisions from an export, offline:
 //!
-//!     dgv-gate replay export.json --gate-key HEX [--strict]
+//!     dgv-gate replay export.json --gate-key HEX [--strict] [--head head.json]
 //!
 //! `export.json` is what GET /decisions/export returns (not redacted). For each record this checks the decision
 //! hash and the gate's signatures, then, for decisions made by policy evaluation, runs the same evaluation again on
@@ -193,15 +193,54 @@ mod tests {
     }
 }
 
-pub(crate) fn run_cli(args: &[String]) -> i32 {
-    let usage = "usage: dgv-gate replay <export.json> --gate-key <64 hex characters> [--strict]";
-    let (path, key, strict) = match args {
-        [path, flag, key] if flag == "--gate-key" => (path, key, false),
-        [path, flag, key, mode] if flag == "--gate-key" && mode == "--strict" => (path, key, true),
-        _ => {
-            eprintln!("{}", usage);
-            return 2;
+/// Why a log head saved earlier does not fit an export, or None if it does. The head is a file from
+/// `GET /decisions/head`: signed by the gate, naming how many records the log held and the newest one's hash.
+fn head_problem(head: &Value, records: &[Value], key: &VerifyingKey) -> Option<String> {
+    let (Some(count), Some(hash), Some(generated)) =
+        (head["count"].as_i64(), head["head_decision_hash"].as_str(), head["generated_unix_ms"].as_i64())
+    else {
+        return Some("the head file is not a log head".to_string());
+    };
+    if head["version"] != 1 {
+        return Some("the head has an unknown version".to_string());
+    }
+    if head["verifying_key"].as_str() != Some(&hex::encode(key.to_bytes())) {
+        return Some("the head is signed by a different key from the one you pinned".to_string());
+    }
+    if !signed(key, &format!("dgv-log-head-v1|{}|{}|{}", count, hash, generated), head["signature"].as_str()) {
+        return Some("the head's signature is not valid".to_string());
+    }
+    if count == 0 {
+        return None;
+    }
+    match records.iter().position(|r| r["decision_hash"].as_str() == Some(hash)) {
+        None => Some("the export no longer holds the record the head names as the newest".to_string()),
+        Some(at) if at as i64 + 1 != count => {
+            Some(format!("the head counted {} records up to its newest, the export holds {}", count, at + 1))
         }
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn run_cli(args: &[String]) -> i32 {
+    let usage = "usage: dgv-gate replay <export.json> --gate-key <64 hex characters> [--strict] [--head <head.json>]";
+    let (mut path, mut key, mut strict, mut head_path) = (None, None, false, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--gate-key" => key = rest.next(),
+            "--strict" => strict = true,
+            "--head" => head_path = rest.next(),
+            _ if path.is_none() && !arg.starts_with("--") => path = Some(arg),
+            _ => {
+                eprintln!("{}", usage);
+                return 2;
+            }
+        }
+    }
+    let (Some(path), Some(key)) = (path, key) else {
+        eprintln!("{}", usage);
+        return 2;
     };
     let key = hex::decode(key)
         .ok()
@@ -216,6 +255,21 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
         eprintln!("the export holds no decisions");
         return 2;
     };
+    let mut head_failed = false;
+    if let Some(head_path) = head_path {
+        let head: Option<Value> = std::fs::read_to_string(head_path).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let Some(head) = head else {
+            eprintln!("cannot read the head file\n{}", usage);
+            return 2;
+        };
+        match head_problem(&head, records, &key) {
+            None => println!("Log head: holds, nothing up to it has been removed"),
+            Some(why) => {
+                println!("Log head: FAILED, {}", why);
+                head_failed = true;
+            }
+        }
+    }
     let (mut recomputed, mut signed_only, mut no_basis, mut failed) = (0, 0, 0, 0);
     // builds other than this one, counted over the records whose signed inputs check out
     let mut others: BTreeMap<String, usize> = BTreeMap::new();
@@ -249,5 +303,5 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
         println!("STRICT: {} records without recorded inputs, {} from another build", no_basis, other);
         return 1;
     }
-    i32::from(failed > 0)
+    i32::from(failed > 0 || head_failed)
 }

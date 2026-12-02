@@ -1,0 +1,35 @@
+# Advisories reviewed and judged not to affect the gate. Each entry says why. Anything NOT listed here fails the
+# weekly audit (.github/workflows/security-audit.yml), so a new advisory is noticed.
+#
+# Open, not listed on purpose: RUSTSEC-2026-0459 (libsqlite3-sys, SQLite page-cache memory returned when a crafted
+# database and write-ahead-log pair is opened; local attack). Fixing it needs sqlx upgraded to a newer major version.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3: wrong results only in the AVX-512 backend, which version 4.x enables only on nightly Rust.
+    # The gate is built on stable (see Dockerfile.gate and the workflows).
+    "RUSTSEC-2026-0620",
+
+    # zip 0.6.6: all six concern reading or extracting archives. The gate only writes a zip
+    # (native/only-lang/src/evidence_store.rs, ZipWriter) and never opens one.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+
+    # url 2.5.8: stack overflow in Url::origin() on nested blob: URLs. The gate refuses any evidence reference
+    # without a host name (blob: has none) before it fetches anything, and calls origin() nowhere.
+    "RUSTSEC-2026-0592",
+
+    # Crates that dgv-gate does not build (checked with `cargo tree -p dgv-gate`): they belong to other crates in this
+    # workspace.
+    "RUSTSEC-2026-0285", # rustls
+    "RUSTSEC-2026-0346", # rustls
+    "RUSTSEC-2026-0348", # rustls
+    "RUSTSEC-2026-0349", # rustls
+    "RUSTSEC-2026-0382", # rustls-webpki
+    "RUSTSEC-2025-0055", # tracing-subscriber 0.2
+    "RUSTSEC-2026-0486", # rustix
+]

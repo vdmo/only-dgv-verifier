@@ -109,6 +109,43 @@ paths:
               schema:
                 $ref: '#/components/schemas/ExecuteResponse'
 
+  /decisions/head:
+    get:
+      tags: [Decisions]
+      summary: Where the decision log stands, signed
+      description: >-
+        The number of records the log holds and the hash of the newest, signed by the gate (the signed text is
+        `dgv-log-head-v1|count|head_decision_hash|generated_unix_ms`). Save it off the gate's machine; a later export
+        can be checked against it with `scripts/verify_decision_chain.py --head` or `dgv-gate replay --head`.
+        Needs the export or admin key.
+      operationId: logHead
+      responses:
+        '200':
+          description: The signed head
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: {type: integer, example: 1}
+                  count: {type: integer}
+                  head_decision_hash: {type: string, description: Empty when the log is empty}
+                  generated_unix_ms: {type: integer}
+                  verifying_key: {type: string}
+                  signature: {type: string}
+        '401':
+          description: Export or admin key required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The head could not be read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /verify/{run_id}:
     get:
       tags: [Core]

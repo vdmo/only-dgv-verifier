@@ -2847,6 +2847,39 @@ struct ExportDecisionsQuery {
     redact: Option<bool>,
 }
 
+/// The text a log head signs. The format is fixed: offline checkers rebuild it.
+fn log_head_message(count: i64, head_decision_hash: &str, generated_unix_ms: i64) -> String {
+    format!("dgv-log-head-v1|{}|{}|{}", count, head_decision_hash, generated_unix_ms)
+}
+
+/// GET /decisions/head: where the log stands, signed by the gate. Kept somewhere the database cannot reach, a head
+/// later shows that records up to that moment were not removed. Needs the export or admin key.
+async fn handle_log_head(State(app): State<AppState>, headers: HeaderMap) -> axum::response::Response {
+    if let Err(resp) = check_export_access(&app, &headers) {
+        return resp;
+    }
+    match app.storage.log_head().await {
+        Ok(head) => {
+            let hash = head.head_decision_hash.unwrap_or_default();
+            let generated = now_unix_ms();
+            let signature = app.keys.sign_decision(&log_head_message(head.count, &hash, generated));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "version": 1,
+                    "count": head.count,
+                    "head_decision_hash": hash,
+                    "generated_unix_ms": generated,
+                    "verifying_key": hex::encode(app.keys.vk.to_bytes()),
+                    "signature": signature,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": format!("storage_error: {}", e)}))).into_response(),
+    }
+}
+
 async fn handle_export_decisions(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -5922,6 +5955,7 @@ async fn main() {
     let public_routes = Router::new()
         .route("/verify/:run_id", get(handle_verify))
         .route("/decisions/export", get(handle_export_decisions))
+        .route("/decisions/head", get(handle_log_head))
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
         .route("/stats", get(handle_stats))
