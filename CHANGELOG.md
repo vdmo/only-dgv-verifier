@@ -1,6 +1,6 @@
 # Changes
 
-## [date]: parallel requests, approvals, policy changes, logging. Upgrade now
+## 2 December 2026: parallel requests, approvals, policy changes, logging. Upgrade now
 
 **Affected:** gates built from commit `21c1a19` or earlier.
 

@@ -9,7 +9,7 @@ action runs.
 > **Status: early software.** It has automated tests. It has had no independent security review. Read
 > [Limits](#limits) before relying on it.
 
-> **Security fixes, [date].** If you run a gate built from `21c1a19` or earlier, upgrade now. Back up the database first, then **save every policy that needs approvals again, with its `approvers`**. See [CHANGELOG.md](CHANGELOG.md).
+> **Security fixes, 2 December 2026.** If you run a gate built from `21c1a19` or earlier, upgrade now. Back up the database first, then **save every policy that needs approvals again, with its `approvers`**. See [CHANGELOG.md](CHANGELOG.md).
 
 > **Security fixes, 1 December 2026.** If you run a gate built from `0ca1899` or earlier, upgrade now. Some settings and client code need to change, and from `c948d20` or earlier you must also **save your policies again**. See [CHANGELOG.md](CHANGELOG.md).
 
