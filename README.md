@@ -198,11 +198,34 @@ dgv-gate replay export.json --gate-key HEX [--strict]
 - Refusals before evaluation (identity, rate limit, circuit breaker), deferrals and delegations are signature-checked only. A repeated "still deferred" answer from `/resolve` is not recorded.
 - Records made before inputs were recorded have none; they are counted, not failed. **So is a record whose inputs were
   deleted.** `--strict` fails the run for them.
-- A record missing from the export altogether is not detected.
+- A record missing from the export altogether is not detected, unless you saved a **log head** from before it was
+  removed (below).
 - Requests refused for a missing login are not recorded.
 - Each record names the gate build that decided it: the version and a fingerprint of the evaluating source and locked
   dependencies. A different build could judge differently, so replay warns, and `--strict` fails. The fingerprint does
   not cover the compiler or build options, and changes with any edit to the gate, so it errs towards warning.
+
+## Saving a log head
+
+`GET /decisions/head` (export or admin key) returns where the log stands: how many records it holds and the hash of
+the newest, signed by the gate. Save it **somewhere the gate's database cannot reach**: another machine, a ticket,
+write-once storage.
+
+```bash
+curl -s -H "X-Export-Key: $KEY" https://gate.example.com/decisions/head > head-$(date +%Y%m%d-%H%M).json
+```
+
+Later, check an export against it:
+
+```bash
+python scripts/verify_decision_chain.py export.json --head head.json
+dgv-gate replay export.json --gate-key HEX --head head.json
+```
+
+Both confirm the head is signed by the gate's key, and that the export still holds the head's newest record at the
+position the head counted. That shows **nothing up to the moment the head was taken was removed**, including the
+newest record, which the hash chain alone cannot show. Records made after the head are not covered, so save a head
+regularly. A head proves nothing about a log you never saved a head for.
 
 ## Limits
 

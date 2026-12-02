@@ -339,6 +339,16 @@ impl Storage for SqliteStorage {
         }
     }
 
+    async fn log_head(&self) -> Result<crate::LogHead, StorageError> {
+        // one statement, so the count and the newest hash come from the same moment
+        let row = sqlx::query(
+            "SELECT latest_decision_hash, (SELECT COUNT(*) FROM decisions) AS n FROM decision_chain_tail WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(crate::LogHead { count: row.get::<i64, _>("n"), head_decision_hash: row.get("latest_decision_hash") })
+    }
+
     async fn save_tool_circuit(&self, c: crate::ToolCircuitRecord) -> Result<(), StorageError> {
         sqlx::query(
             r#"INSERT INTO tool_circuits (tool, consecutive_failures, opened_at_ms, circuit_open)

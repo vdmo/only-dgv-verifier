@@ -324,9 +324,18 @@ pub trait Storage: Send + Sync {
     async fn list_tool_circuits(&self) -> Result<Vec<ToolCircuitRecord>, StorageError>;
     /// The decision with this hash that was made at this moment: the one a token was issued from.
     async fn get_decision_issued_at(&self, decision_hash: &str, created_unix_ms: i64) -> Result<Option<DecisionRecord>, StorageError>;
+    /// How many records the log holds and the hash of the newest, read together.
+    async fn log_head(&self) -> Result<LogHead, StorageError>;
 
     // Health
     async fn ping(&self) -> Result<(), StorageError>;
+}
+
+/// Where the decision log stands: how many records it holds and the hash of the newest. Both come from one read.
+#[derive(Debug, Clone)]
+pub struct LogHead {
+    pub count: i64,
+    pub head_decision_hash: Option<String>,
 }
 
 /// A tool's circuit breaker, kept so that a restart does not reopen a closed tool.

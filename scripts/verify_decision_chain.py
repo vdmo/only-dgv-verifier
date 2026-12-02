@@ -20,7 +20,11 @@ itself guarantees on the live path:
 
 Usage:
     pip install pynacl
-    python scripts/verify_decision_chain.py decisions_export.json
+    python scripts/verify_decision_chain.py decisions_export.json [--head head.json]
+
+With --head, the verifier also checks a signed log head saved earlier from `GET /decisions/head`: that the head is
+signed by the same gate key, and that the export still holds the head's newest record at the position the head
+counted. That shows nothing up to the moment the head was taken has been removed, which the chain alone cannot.
 
 Exit code 0 if every record passes all three checks; 1 otherwise, with the
 first failing record and which check failed printed to stderr.
@@ -157,9 +161,32 @@ def verify_chain(export):
     return errors
 
 
+def check_head(export, head):
+    """Why a saved log head does not fit this export, or None if it does."""
+    if head.get("version") != 1:
+        return "the head has an unknown version"
+    if head.get("verifying_key") != export.get("verifying_key"):
+        return "the head is signed by a different key from the export"
+    try:
+        message = f"dgv-log-head-v1|{head['count']}|{head['head_decision_hash']}|{head['generated_unix_ms']}"
+        VerifyKey(bytes.fromhex(head["verifying_key"])).verify(message.encode("utf-8"), bytes.fromhex(head["signature"]))
+    except (BadSignatureError, ValueError, KeyError):
+        return "the head's signature is not valid"
+    hashes = [d["decision_hash"] for d in export["decisions"]]
+    if head["count"] == 0:
+        return None
+    if head["head_decision_hash"] not in hashes:
+        return "the export no longer holds the record the head names as the newest"
+    position = hashes.index(head["head_decision_hash"]) + 1
+    if position != head["count"]:
+        return f"the head counted {head['count']} records up to its newest, the export holds {position}"
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("export_file", help="JSON file from GET /decisions/export")
+    ap.add_argument("--head", help="JSON file saved earlier from GET /decisions/head")
     args = ap.parse_args()
 
     with open(args.export_file) as f:
@@ -168,7 +195,16 @@ def main():
     print(f"Loaded {len(export['decisions'])} decision(s) from {args.export_file}\n")
     errors = verify_chain(export)
 
+    head_problem = None
+    if args.head:
+        with open(args.head) as f:
+            head_problem = check_head(export, json.load(f))
+        print(("Log head: " + head_problem) if head_problem else "Log head: holds, nothing up to it has been removed")
+
     print()
+    if head_problem:
+        print(f"\u274c the saved log head does not fit: {head_problem}", file=sys.stderr)
+        sys.exit(1)
     if errors:
         print(f"❌ {len(errors)} record(s) failed verification:", file=sys.stderr)
         for i, run_id, chain_ok, payload_ok, sig_ok in errors:

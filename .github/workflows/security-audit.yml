@@ -1,0 +1,33 @@
+name: security-audit
+
+# Checks the locked dependencies against the RustSec advisory database. It reads the repository and nothing else.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["native/Cargo.lock", "native/**/Cargo.toml", ".github/workflows/security-audit.yml"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable --no-self-update && rustup default stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit the locked dependencies
+        working-directory: native
+        shell: bash
+        run: |
+          { echo "### cargo audit, commit $GITHUB_SHA"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          cargo audit 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $status

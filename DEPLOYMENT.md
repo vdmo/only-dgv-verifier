@@ -131,6 +131,7 @@ multi-node:
 | Rotate signing key | Replace `/data/dgv_signing_key.hex`; old receipts no longer verify against the new key — archive the old public half in your audit records first |
 | Rotate agent keys | `DELETE /admin/agents/keys/:id` then re-register; revocation propagates via shared store + gossip |
 | Backup | `pg_dump` the `dgv_gate` DB **plus** the signing key file — receipts are worthless without both |
+| Log head | Save `GET /decisions/head` regularly (for example hourly) **off the gate's machine**, and check exports against it with `--head`. It is the only way to show that the newest records were not removed |
 | Observe | `GET /metrics` (Prometheus), `GET /revocations/digest` (divergence check across nodes), `DGV_LOG_FORMAT=json` logs |
 | Upgrade | Back up the database, then `git pull && docker compose -f docker-compose.gate.yml up -d --build`. Migrations run at boot and add the `tool_circuits` table and two policy columns. Then save every policy that needs approvals again with `approvers` |
 | Reopen a closed tool | It stays closed across restarts until the cooldown passes or an administrator resets it |
