@@ -1,5 +1,13 @@
 # Changes
 
+## 3 December 2026: first requests on a new SQLite database
+
+| What was wrong | Now |
+|---|---|
+| On a new SQLite database, one of the first policy reads could fail inside the database driver, and the request was refused with `no_policy_for_tool_action` although the policy was stored. Nothing was approved that should not have been. A restart on the same database did not have the fault. | The tables are set up on connections of their own, which are closed before the gate starts serving. |
+
+No database change and no setting change.
+
 ## 2 December 2026: signed log head, dependency updates, weekly dependency audit
 
 | What was missing | Now |
