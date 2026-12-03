@@ -26,8 +26,19 @@ impl SqliteStorage {
         let opts = SqliteConnectOptions::from_str(database_url)?
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-        let pool = SqlitePool::connect_with(opts).await?;
-        Self::migrate(&pool).await?;
+        // The tables are changed on a pool of their own, which is then closed: a connection that prepared a query
+        // before a column was added would otherwise keep reading rows with the old column count and panic.
+        // (An in-memory database lives only as long as its pool, so it is changed on the pool it keeps.)
+        let pool = if database_url.contains(":memory:") {
+            let pool = SqlitePool::connect_with(opts).await?;
+            Self::migrate(&pool).await?;
+            pool
+        } else {
+            let setup = SqlitePool::connect_with(opts.clone()).await?;
+            Self::migrate(&setup).await?;
+            setup.close().await;
+            SqlitePool::connect_with(opts).await?
+        };
         Ok(Self { pool, chain: tokio::sync::Mutex::new(()) })
     }
 
@@ -1084,5 +1095,64 @@ impl Storage for SqliteStorage {
     async fn ping(&self) -> Result<(), StorageError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fresh_database_tests {
+    use super::*;
+
+    /// A new database gains columns while it is being opened. Every connection the gate then uses must see them: a
+    /// stale one panicked on the first policy read, and the request was refused as if no policy existed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_policy_read_on_a_new_database_finds_the_policy() {
+        let dir = std::env::temp_dir().join(format!("dgv-fresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut failures = Vec::new();
+        for round in 0..300 {
+            let path = dir.join(format!("{}.db", round));
+            let storage = SqliteStorage::new(&format!("sqlite://{}", path.display())).await.unwrap();
+            let policy = PolicyRecord {
+                policy_id: "p".into(),
+                tool: "t".into(),
+                action: "a".into(),
+                script: "residual()".into(),
+                policy_version: "1".into(),
+                created_unix_ms: 1,
+                active: true,
+                signature: None,
+                min_approvals: 0,
+                min_justification_length: 0,
+                approvers: Vec::new(),
+                amount_param: None,
+            };
+            storage.store_policy(policy).await.unwrap();
+            let reads = (0..8).map(|_| storage.get_active_policy("t", "a"));
+            for read in futures_join(reads).await {
+                if !matches!(read, Ok(Some(_))) {
+                    failures.push(round);
+                }
+            }
+            storage.pool.close().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "the policy was not found in rounds {:?}", failures);
+    }
+
+    async fn futures_join<F: std::future::Future>(all: impl Iterator<Item = F>) -> Vec<F::Output> {
+        let mut pinned: Vec<_> = all.map(Box::pin).collect();
+        let mut done: Vec<Option<F::Output>> = pinned.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            for (future, slot) in pinned.iter_mut().zip(done.iter_mut()) {
+                if slot.is_none() {
+                    if let std::task::Poll::Ready(value) = future.as_mut().poll(cx) {
+                        *slot = Some(value);
+                    }
+                }
+            }
+            if done.iter().all(Option::is_some) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        done.into_iter().flatten().collect()
     }
 }
