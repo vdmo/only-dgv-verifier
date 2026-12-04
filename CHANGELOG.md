@@ -1,5 +1,13 @@
 # Changes
 
+## 4 December 2026: newer bundled SQLite
+
+| What was wrong | Now |
+|---|---|
+| The bundled SQLite was older than 3.54.0, which can return leftover memory when it opens a crafted database file and write-ahead-log pair ([RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html)). It needs someone who can write the gate's database files. | The gate bundles SQLite 3.54.1 (`libsqlite3-sys` 0.40.0, `sqlx` 0.9.1). |
+
+No database change and no setting change.
+
 ## 3 December 2026: first requests on a new SQLite database
 
 | What was wrong | Now |
