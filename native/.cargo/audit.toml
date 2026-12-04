@@ -1,8 +1,5 @@
 # Advisories reviewed and judged not to affect the gate. Each entry says why. Anything NOT listed here fails the
 # weekly audit (.github/workflows/security-audit.yml), so a new advisory is noticed.
-#
-# Open, not listed on purpose: RUSTSEC-2026-0459 (libsqlite3-sys, SQLite page-cache memory returned when a crafted
-# database and write-ahead-log pair is opened; local attack). Fixing it needs sqlx upgraded to a newer major version.
 
 [advisories]
 ignore = [
